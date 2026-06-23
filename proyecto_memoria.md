@@ -109,3 +109,6 @@ Para iniciar la aplicación en tu entorno local:
   - Inicialización del repositorio Git, vinculación al repositorio remoto de GitHub (https://github.com/peri294/PPR.git) y primer push a la rama `main`.
   - **Corrección de Bug**: Se corrigió el backend en `server.js` para acumular correctamente los montos consumidos cuando una misma mesa realiza múltiples pedidos sucesivos, y archivar correctamente todos los pedidos de la mesa al cerrar la cuenta.
   - **Prueba E2E Multi-Pedido**: Validación exitosa con subagente donde un cliente pide un *Espresso Italiano* ($1800), se le entrega, luego pide un *Cinnamon Roll* ($2200), acumulando correctamente **$4000** en el mostrador, solicitando la cuenta y cerrando la mesa de manera fluida.
+* **2026-06-21**:
+  - Creación de [agents.md](file:///c:/Users/cacog/OneDrive/Escritorio/PPR/agents.md) con directrices claras para la selección de modelos (Pro vs. Flash) según la complejidad y el tipo de tareas a realizar en el proyecto.
+
