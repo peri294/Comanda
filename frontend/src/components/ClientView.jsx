@@ -1,14 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Coffee, ShoppingBag, X, Plus, Minus, CreditCard,
+  Coffee, ShoppingBag, X, Plus, Minus, CreditCard, QrCode,
   DollarSign, CheckCircle, Clock, ChefHat, Bell, Hand, Receipt, ChevronUp, ChevronDown
 } from 'lucide-react';
 import { useSocketRoom } from '../hooks/useSocketRoom';
 import { BACKEND_URL } from '../config';
 import { MENU_CATEGORIES } from '../menuCategories';
-
-const categories = [{ id: 'todos', label: 'Todo' }, ...MENU_CATEGORIES];
 
 const categoryEmojis = {
   bebidas_calientes: '☕',
@@ -16,6 +14,14 @@ const categoryEmojis = {
   pasteleria: '🍰',
   salado: '🥪'
 };
+
+const buildCartKey = (productId, selectedModifiers = []) => {
+  const sortedModNames = [...selectedModifiers].map(m => m.name).sort();
+  return `${productId}::${sortedModNames.join('|')}`;
+};
+
+const calcModsExtra = (selectedModifiers = []) =>
+  selectedModifiers.reduce((sum, m) => sum + (Number(m.price) || 0), 0);
 
 // Pantalla completa que reemplaza a la vista de la mesa (mesa no disponible, visita
 // terminada o mesa bloqueada).
@@ -33,10 +39,14 @@ function Notice({ icon: Icon, iconColor, title, children }) {
 
 export default function ClientView({ tableId, qrToken, socket }) {
   const [menu, setMenu] = useState([]);
+  const [categories, setCategories] = useState(MENU_CATEGORIES);
   const [activeCategory, setActiveCategory] = useState('todos');
   const [cart, setCart] = useState([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [notes, setNotes] = useState('');
+  const [failedImages, setFailedImages] = useState({});
+  const [modifierProduct, setModifierProduct] = useState(null);
+  const [selectedModNames, setSelectedModNames] = useState([]);
 
   // Table and Order States from Socket
   const [tableState, setTableState] = useState({
@@ -79,32 +89,69 @@ export default function ClientView({ tableId, qrToken, socket }) {
   // dejar que el cliente envíe items que el backend va a rechazar en silencio.
   const applyMenu = (newMenu) => {
     setMenu(newMenu);
-    setCart(prevCart => prevCart
-      .map(cartItem => {
+    setCart(prevCart => {
+      const merged = new Map();
+      for (const cartItem of prevCart) {
         const current = newMenu.find(m => m.id === cartItem.id);
-        if (!current || !current.available) return null;
-        return { ...cartItem, name: current.name, price: current.price };
-      })
-      .filter(Boolean)
-    );
+        if (!current || !current.available) continue;
+        const currentMods = Array.isArray(current.modifiers) ? current.modifiers : [];
+        const validMods = (cartItem.selectedModifiers || [])
+          .map(sel => currentMods.find(m => m.name === sel.name))
+          .filter(Boolean)
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const cartKey = buildCartKey(current.id, validMods);
+        const unitPrice = current.price + calcModsExtra(validMods);
+        const existing = merged.get(cartKey);
+        if (existing) {
+          merged.set(cartKey, { ...existing, quantity: existing.quantity + cartItem.quantity });
+        } else {
+          merged.set(cartKey, {
+            ...cartItem,
+            name: current.name,
+            basePrice: current.price,
+            price: unitPrice,
+            selectedModifiers: validMods,
+            cartKey
+          });
+        }
+      }
+      return Array.from(merged.values());
+    });
+    setModifierProduct(prev => {
+      if (!prev) return null;
+      const current = newMenu.find(m => m.id === prev.id);
+      if (!current || !current.available || !Array.isArray(current.modifiers) || current.modifiers.length === 0) {
+        return null;
+      }
+      return current;
+    });
   };
 
-  // Fetch del menú, también tras cada reconexión del socket: el re-join ya re-hidrata
-  // mesa y pedidos (el server los re-emite), pero un menu-updated emitido mientras
-  // estuvimos sin conexión se perdió y solo se recupera pidiendo el menú de nuevo.
+  // Fetch del menú y configuración (categorías), también tras cada reconexión del socket:
+  // el re-join ya re-hidrata mesa y pedidos (el server los re-emite), pero un menu-updated
+  // o categories-updated emitido mientras estuvimos sin conexión se perdió y se recupera aquí.
   useEffect(() => {
-    const fetchMenu = () => {
+    const fetchMenuAndConfig = () => {
       fetch(`${BACKEND_URL}/api/menu`)
         .then(res => res.json())
         .then(applyMenu)
         .catch(err => console.error("Error fetching menu:", err))
         .finally(() => setLoading(false));
+
+      fetch(`${BACKEND_URL}/api/config`)
+        .then(res => res.json())
+        .then(data => {
+          if (Array.isArray(data?.categories) && data.categories.length > 0) {
+            setCategories(data.categories);
+          }
+        })
+        .catch(err => console.error("Error fetching config:", err));
     };
 
-    fetchMenu();
+    fetchMenuAndConfig();
     if (!socket) return;
-    socket.on('connect', fetchMenu);
-    return () => socket.off('connect', fetchMenu);
+    socket.on('connect', fetchMenuAndConfig);
+    return () => socket.off('connect', fetchMenuAndConfig);
   }, [socket]);
 
   // El token del QR viaja en el join: el server ata esta conexión a la mesa solo si es válido.
@@ -130,6 +177,8 @@ export default function ClientView({ tableId, qrToken, socket }) {
       setCart([]);
       setOrders({});
       setNotes('');
+      setModifierProduct(null);
+      setSelectedModNames([]);
     };
 
     // El mostrador dio de baja la mesa o regeneró su QR mientras la estábamos mirando
@@ -168,6 +217,13 @@ export default function ClientView({ tableId, qrToken, socket }) {
     // se sincronizan en vivo con la misma lógica del fetch inicial.
     socket.on('menu-updated', applyMenu);
 
+    const handleCategoriesUpdated = (nextCategories) => {
+      if (Array.isArray(nextCategories) && nextCategories.length > 0) {
+        setCategories(nextCategories);
+      }
+    };
+    socket.on('categories-updated', handleCategoriesUpdated);
+
     return () => {
       socket.off('table-state');
       socket.off('table-removed');
@@ -176,6 +232,7 @@ export default function ClientView({ tableId, qrToken, socket }) {
       socket.off('assistance-resolved');
       socket.off('assistance-ack');
       socket.off('menu-updated');
+      socket.off('categories-updated', handleCategoriesUpdated);
     };
   }, [socket, tableId]);
 
@@ -190,23 +247,59 @@ export default function ClientView({ tableId, qrToken, socket }) {
   };
 
   // Add item to cart
-  const addToCart = (product) => {
+  const addToCart = (product, selectedModifiers = []) => {
+    const sortedMods = [...selectedModifiers].sort((a, b) => a.name.localeCompare(b.name));
+    const cartKey = buildCartKey(product.id, sortedMods);
+    const unitPrice = product.price + calcModsExtra(sortedMods);
     setCart(prevCart => {
-      const existing = prevCart.find(item => item.id === product.id);
+      const existing = prevCart.find(item => item.cartKey === cartKey);
       if (existing) {
         return prevCart.map(item =>
-          item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item
+          item.cartKey === cartKey ? { ...item, quantity: item.quantity + 1 } : item
         );
       }
-      return [...prevCart, { ...product, quantity: 1 }];
+      return [
+        ...prevCart,
+        {
+          ...product,
+          cartKey,
+          basePrice: product.price,
+          price: unitPrice,
+          selectedModifiers: sortedMods,
+          quantity: 1
+        }
+      ];
     });
   };
 
+  const handleAddClick = (product) => {
+    if (Array.isArray(product.modifiers) && product.modifiers.length > 0) {
+      setModifierProduct(product);
+      setSelectedModNames([]);
+    } else {
+      addToCart(product, []);
+    }
+  };
+
+  const toggleModifier = (modName) => {
+    setSelectedModNames(prev =>
+      prev.includes(modName) ? prev.filter(n => n !== modName) : [...prev, modName]
+    );
+  };
+
+  const confirmModifiers = () => {
+    if (!modifierProduct) return;
+    const chosen = (modifierProduct.modifiers || []).filter(m => selectedModNames.includes(m.name));
+    addToCart(modifierProduct, chosen);
+    setModifierProduct(null);
+    setSelectedModNames([]);
+  };
+
   // Modify quantity
-  const updateQuantity = (productId, amount) => {
+  const updateQuantity = (cartKey, amount) => {
     setCart(prevCart => {
       return prevCart.map(item => {
-        if (item.id === productId) {
+        if (item.cartKey === cartKey) {
           const nextQty = item.quantity + amount;
           return nextQty > 0 ? { ...item, quantity: nextQty } : null;
         }
@@ -240,7 +333,11 @@ export default function ClientView({ tableId, qrToken, socket }) {
     if (cart.length === 0) return;
 
     socket.emit('new-order', {
-      items: cart.map(item => ({ productId: item.id, quantity: item.quantity })),
+      items: cart.map(item => ({
+        productId: item.id,
+        quantity: item.quantity,
+        modifiers: (item.selectedModifiers || []).map(m => m.name)
+      })),
       notes
     });
 
@@ -305,8 +402,16 @@ export default function ClientView({ tableId, qrToken, socket }) {
             }`}>
               {tableState.status === 'pedido_pendiente' && <>⌛ Pedido Recibido</>}
               {tableState.status === 'comiendo' && <>🥞 Disfrutando del Servicio</>}
-              {tableState.status === 'esperando_cuenta' && <>💵 Esperando al Encargado (Efectivo)</>}
-              {tableState.status === 'pagando_tarjeta' && <>💳 Paga en Mostrador con Tarjeta</>}
+              {tableState.status === 'esperando_cuenta' && (
+                tableState.paymentMethod === 'transferencia'
+                  ? <>📱 Pagás por Transferencia / QR en mostrador</>
+                  : <>💵 Esperando al Encargado (Efectivo)</>
+              )}
+              {tableState.status === 'pagando_tarjeta' && (
+                tableState.paymentMethod === 'transferencia'
+                  ? <>📱 Pagás por Transferencia / QR en mostrador</>
+                  : <>💳 Paga en Mostrador con Tarjeta</>
+              )}
             </span>
           </div>
         )}
@@ -394,9 +499,16 @@ export default function ClientView({ tableId, qrToken, socket }) {
                 <div key={order.id} style={{ marginBottom: '12px' }}>
                   <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '4px' }}>Pedido {orderIdx + 1}</p>
                   {order.items.map((item, idx) => (
-                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.9rem', padding: '4px 0' }}>
-                      <span>{item.quantity}x {item.name}</span>
-                      <span>${item.price * item.quantity}</span>
+                    <div key={idx} style={{ padding: '4px 0' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.9rem' }}>
+                        <span>{item.quantity}x {item.name}</span>
+                        <span>${item.price * item.quantity}</span>
+                      </div>
+                      {Array.isArray(item.modifiers) && item.modifiers.length > 0 && (
+                        <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', paddingLeft: '12px' }}>
+                          + {item.modifiers.map(m => (typeof m === 'string' ? m : m.name)).join(', ')}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -417,12 +529,15 @@ export default function ClientView({ tableId, qrToken, socket }) {
           <p style={{ color: 'var(--text-secondary)', marginBottom: '16px', fontSize: '0.9rem' }}>
             Consumo total actual: <span style={{ fontWeight: 700, color: 'var(--accent-gold)', fontSize: '1.1rem' }}>${tableState.total}</span>
           </p>
-          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
             <button className="btn-primary" onClick={() => requestBill('efectivo')}>
               <DollarSign size={16} /> Cerrar en Efectivo
             </button>
             <button className="btn-secondary" onClick={() => requestBill('tarjeta')}>
               <CreditCard size={16} /> Pagar con Tarjeta
+            </button>
+            <button className="btn-secondary" onClick={() => requestBill('transferencia')}>
+              <QrCode size={16} /> Transferencia / QR
             </button>
           </div>
         </div>
@@ -434,9 +549,11 @@ export default function ClientView({ tableId, qrToken, socket }) {
           <Bell size={48} className="status-pedido_pendiente" style={{ margin: '0 auto 16px auto', animation: 'pulse-glow 1.5s infinite' }} />
           <h3 style={{ fontSize: '1.3rem', fontWeight: 700 }}>Cuenta Solicitada</h3>
           <p style={{ color: 'var(--text-secondary)', marginTop: '8px', maxWidth: '350px', margin: '8px auto 0 auto' }}>
-            {tableState.status === 'esperando_cuenta'
-              ? 'El encargado se acercará a la mesa a traerte la cuenta y cobrar en efectivo.'
-              : 'Acércate al mostrador para realizar el pago con tu tarjeta de débito o crédito.'}
+            {tableState.paymentMethod === 'transferencia'
+              ? 'Pagás por Transferencia / QR en mostrador. Acércate para escanear el código o confirmar tu transferencia.'
+              : tableState.status === 'esperando_cuenta'
+                ? 'El encargado se acercará a la mesa a traerte la cuenta y cobrar en efectivo.'
+                : 'Acércate al mostrador para realizar el pago con tu tarjeta de débito o crédito.'}
           </p>
           <div style={{ marginTop: '20px', fontSize: '1.5rem', fontWeight: 800, color: 'var(--accent-gold)' }}>
             Total: ${tableState.total}
@@ -455,7 +572,7 @@ export default function ClientView({ tableId, qrToken, socket }) {
 
       {/* Categories Filter Bar */}
       <div className="filter-bar">
-        {categories.map(cat => (
+        {[{ id: 'todos', label: 'Todo' }, ...categories].map(cat => (
           <button
             key={cat.id}
             className={`filter-btn ${activeCategory === cat.id ? 'active' : ''}`}
@@ -468,43 +585,57 @@ export default function ClientView({ tableId, qrToken, socket }) {
 
       {/* Menu Grid */}
       <div className="menu-grid">
-        {filteredMenu.map(item => (
-          <div key={item.id} className="glass-panel menu-card" style={item.available === false ? { opacity: 0.55 } : undefined}>
-            <div className="menu-card-img-container">
-              <div className="menu-card-img-placeholder">
-                {categoryEmojis[item.category] || '☕'}
-              </div>
-            </div>
-            <div className="menu-card-content">
-              <span className="menu-card-category">
-                {item.category.replace('_', ' ')}
-              </span>
-              <h4 className="menu-card-title">{item.name}</h4>
-              <p className="menu-card-description">{item.description}</p>
-
-              <div className="menu-card-footer">
-                <span className="menu-card-price">${item.price}</span>
-                {item.available === false ? (
-                  <button
-                    className="btn-secondary"
-                    style={{ padding: '8px 16px', borderRadius: '8px', fontSize: '0.85rem', cursor: 'not-allowed' }}
-                    disabled
-                  >
-                    Agotado
-                  </button>
+        {filteredMenu.map(item => {
+          const hasImage = Boolean(item.imageUrl && item.imageUrl.trim()) && !failedImages[item.imageUrl];
+          const categoryLabel = categories.find(c => c.id === item.category)?.label || (item.category || '').replace(/_/g, ' ');
+          return (
+            <div key={item.id} className="glass-panel menu-card" style={item.available === false ? { opacity: 0.55 } : undefined}>
+              <div className="menu-card-img-container">
+                {hasImage ? (
+                  <img
+                    src={item.imageUrl}
+                    alt={item.name}
+                    className="menu-card-img"
+                    loading="lazy"
+                    onError={() => setFailedImages(prev => ({ ...prev, [item.imageUrl]: true }))}
+                  />
                 ) : (
-                  <button
-                    className="btn-primary"
-                    style={{ padding: '8px 16px', borderRadius: '8px', fontSize: '0.85rem' }}
-                    onClick={() => addToCart(item)}
-                  >
-                    <Plus size={14} /> Agregar
-                  </button>
+                  <div className="menu-card-img-placeholder">
+                    {categoryEmojis[item.category] || '☕'}
+                  </div>
                 )}
               </div>
+              <div className="menu-card-content">
+                <span className="menu-card-category">
+                  {categoryLabel}
+                </span>
+                <h4 className="menu-card-title">{item.name}</h4>
+                <p className="menu-card-description">{item.description}</p>
+
+                <div className="menu-card-footer">
+                  <span className="menu-card-price">${item.price}</span>
+                  {item.available === false ? (
+                    <button
+                      className="btn-secondary"
+                      style={{ padding: '8px 16px', borderRadius: '8px', fontSize: '0.85rem', cursor: 'not-allowed' }}
+                      disabled
+                    >
+                      Agotado
+                    </button>
+                  ) : (
+                    <button
+                      className="btn-primary"
+                      style={{ padding: '8px 16px', borderRadius: '8px', fontSize: '0.85rem' }}
+                      onClick={() => handleAddClick(item)}
+                    >
+                      <Plus size={14} /> Agregar
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* Floating Cart Button (portaled to <body> so it stays fixed to the viewport,
@@ -532,17 +663,22 @@ export default function ClientView({ tableId, qrToken, socket }) {
 
             <div style={{ margin: '15px 0' }}>
               {cart.map(item => (
-                <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 0', borderBottom: '1px solid var(--border-color)' }}>
+                <div key={item.cartKey} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 0', borderBottom: '1px solid var(--border-color)' }}>
                   <div>
                     <h4 style={{ fontWeight: 600 }}>{item.name}</h4>
+                    {item.selectedModifiers && item.selectedModifiers.length > 0 && (
+                      <div style={{ fontSize: '0.8rem', color: 'var(--accent-gold)', marginTop: '2px' }}>
+                        + {item.selectedModifiers.map(m => m.name).join(', ')}
+                      </div>
+                    )}
                     <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>${item.price} c/u</span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <button className="btn-secondary" style={{ padding: '6px', borderRadius: '6px' }} onClick={() => updateQuantity(item.id, -1)}>
+                    <button className="btn-secondary" style={{ padding: '6px', borderRadius: '6px' }} onClick={() => updateQuantity(item.cartKey, -1)}>
                       <Minus size={14} />
                     </button>
                     <span style={{ fontWeight: 700 }}>{item.quantity}</span>
-                    <button className="btn-secondary" style={{ padding: '6px', borderRadius: '6px' }} onClick={() => updateQuantity(item.id, 1)}>
+                    <button className="btn-secondary" style={{ padding: '6px', borderRadius: '6px' }} onClick={() => updateQuantity(item.cartKey, 1)}>
                       <Plus size={14} />
                     </button>
                   </div>
@@ -551,12 +687,18 @@ export default function ClientView({ tableId, qrToken, socket }) {
             </div>
 
             <div style={{ marginTop: '20px' }}>
-              <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'block', marginBottom: '8px' }}>
-                Notas especiales para la cocina
-              </label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  Notas especiales para la cocina
+                </label>
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                  {notes.length}/300
+                </span>
+              </div>
               <textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
+                maxLength={300}
                 placeholder="Ej. café sin azúcar, medialuna bien caliente..."
                 style={{
                   width: '100%',
@@ -590,6 +732,79 @@ export default function ClientView({ tableId, qrToken, socket }) {
               onClick={submitOrder}
             >
               Confirmar y Enviar Pedido
+            </button>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Product Modifiers Modal (portaled to <body>) */}
+      {modifierProduct && createPortal(
+        <div className="modal-overlay" onClick={() => { setModifierProduct(null); setSelectedModNames([]); }}>
+          <div className="glass-panel modal-content" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 style={{ fontSize: '1.25rem', fontWeight: 700 }}>{modifierProduct.name}</h3>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                  Precio base: ${modifierProduct.price}
+                </span>
+              </div>
+              <button className="modal-close" onClick={() => { setModifierProduct(null); setSelectedModNames([]); }}>
+                <X size={24} />
+              </button>
+            </div>
+
+            <div style={{ margin: '16px 0' }}>
+              <p style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '12px' }}>
+                Personalizá tu pedido (opcional)
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {(modifierProduct.modifiers || []).map(mod => {
+                  const checked = selectedModNames.includes(mod.name);
+                  return (
+                    <label
+                      key={mod.name}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '10px 12px',
+                        borderRadius: '10px',
+                        border: `1px solid ${checked ? 'var(--accent-gold)' : 'var(--border-color)'}`,
+                        background: checked ? 'rgba(212, 163, 115, 0.1)' : 'rgba(0, 0, 0, 0.2)',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleModifier(mod.name)}
+                        />
+                        <span>{mod.name}</span>
+                      </span>
+                      <span style={{ color: 'var(--accent-gold)', fontWeight: 600, fontSize: '0.9rem' }}>
+                        +${mod.price}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '16px', paddingTop: '12px', borderTop: '1px solid var(--border-color)' }}>
+              <span style={{ color: 'var(--text-secondary)' }}>Total unitario:</span>
+              <span style={{ fontSize: '1.25rem', fontWeight: 800, color: 'var(--accent-gold)' }}>
+                ${modifierProduct.price + calcModsExtra((modifierProduct.modifiers || []).filter(m => selectedModNames.includes(m.name)))}
+              </span>
+            </div>
+
+            <button
+              className="btn-primary"
+              style={{ width: '100%', marginTop: '16px' }}
+              onClick={confirmModifiers}
+            >
+              Agregar al Pedido
             </button>
           </div>
         </div>,

@@ -306,6 +306,13 @@ body {
   justify-content: center;
 }
 
+.menu-card-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 .menu-card-img-placeholder {
   font-size: 3rem;
   opacity: 0.6;
@@ -370,7 +377,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 90;
+  z-index: 1000;
   transition: var(--transition-smooth);
 }
 
@@ -437,6 +444,12 @@ body {
 }
 
 /* Counter / Board Specific styles */
+.counter-layout {
+  display: grid;
+  grid-template-columns: 1fr 320px;
+  gap: 24px;
+}
+
 .counter-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
@@ -682,7 +695,13 @@ body {
   justify-content: center;
 }
 
-/* Mobile responsive fixes */
+/* Tablet & Mobile responsive fixes */
+@media (max-width: 1024px) {
+  .counter-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 768px) {
   .main-content {
     padding: 16px;
@@ -696,29 +715,6 @@ body {
   .kitchen-board, .counter-grid {
     grid-template-columns: 1fr;
   }
-}
-
-.cart-float-btn {
-  position: fixed;
-  bottom: 24px;
-  right: 24px;
-  width: 64px;
-  height: 64px;
-  border-radius: 50%;
-  background: linear-gradient(135deg, var(--accent-gold), var(--accent-mocha-light));
-  color: var(--bg-dark);
-  border: none;
-  box-shadow: 0 10px 25px rgba(212, 163, 115, 0.4), var(--shadow-glow);
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-  transition: transform 0.2s ease;
-}
-
-.cart-float-btn:hover {
-  transform: scale(1.1);
 }
 
 /* QR de una mesa (TableQrModal). Fondo blanco siempre: un QR claro sobre oscuro

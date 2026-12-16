@@ -1,8 +1,19 @@
 // Utilidades de Web Audio para los tonos sintéticos de notificación
 // (evita depender de archivos .mp3 que puedan fallar en la carga local).
 
+// Reutilizamos un único AudioContext en toda la sesión (los navegadores limitan
+// la cantidad de instancias simultáneas y pueden dejar de reproducir sonidos).
+let sharedCtx = null;
+
 export function createAudioContext() {
-  return new (window.AudioContext || window.webkitAudioContext)();
+  if (!sharedCtx || sharedCtx.state === 'closed') {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    sharedCtx = new AudioCtx();
+  }
+  if (sharedCtx.state === 'suspended') {
+    sharedCtx.resume().catch(() => {});
+  }
+  return sharedCtx;
 }
 
 // Reproduce un tono simple. `at` es el offset en segundos desde ahora.

@@ -7,6 +7,8 @@ import path from 'path';
 import { existsSync } from 'fs';
 import { fileURLToPath } from 'url';
 import {
+  db,
+  DB_PATH,
   loadState,
   persistTable,
   persistOrder,
@@ -15,11 +17,25 @@ import {
   deleteTable,
   persistMenuItem,
   deleteMenuItem,
+  persistCategory,
+  deleteCategory,
+  getShopConfig,
+  setShopConfig,
   resetState,
   runInTransaction,
+  getCurrentRegisterSummary,
   getDailySalesTotal,
-  closeRegister
+  closeRegister,
+  getRegisterClosures
 } from './db.js';
+import {
+  createSessionStore,
+  createRateLimiter,
+  httpRateLimitMiddleware,
+  timingSafeEqualStr,
+  sanitizeNotes
+} from './security.js';
+import { scheduleDailyBackup } from './backup.js';
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 // Demo pública del portfolio: expone los links de las mesas y las contraseñas en el
@@ -48,14 +64,21 @@ const app = express();
 if (CORS_ORIGIN) app.use(cors({ origin: CORS_ORIGIN }));
 app.use(express.json());
 
-// Tokens de sesión válidos por rol. Se quedan en memoria a propósito (a diferencia
-// de mesas/pedidos, que se persisten en SQLite): son sesiones de tablet de turno,
-// re-loguearse tras un restart no es pérdida de datos, y guardar tokens de sesión
-// en disco sería un riesgo de seguridad innecesario para este alcance.
-const validTokens = { kitchen: new Set(), counter: new Set() };
+// Tokens de sesión válidos por rol (con TTL y limpieza automática en memoria).
+const sessionStore = createSessionStore();
 
-const staffRoleOf = (token) =>
-  validTokens.counter.has(token) ? 'counter' : validTokens.kitchen.has(token) ? 'kitchen' : null;
+const staffRoleOf = (token) => sessionStore.roleOf(token);
+
+const loginRateLimit = httpRateLimitMiddleware({
+  windowMs: 15 * 60_000,
+  max: IS_PRODUCTION ? 15 : 500,
+  message: 'Demasiados intentos, esperá unos minutos'
+});
+
+const clientEventLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: IS_PRODUCTION ? 20 : 500
+});
 
 // Exige un token de staff (cocina o mostrador) vía header "Authorization: Bearer <token>".
 // Deja el rol en req.staffRole para los endpoints que muestran distinto según quién pide.
@@ -103,14 +126,18 @@ const createTable = (id) => ({
 // porque cada siembra (incluido /api/test/reset) tiene que generar tokens nuevos.
 const initialTables = () => Array.from({ length: 12 }, (_, i) => createTable(String(i + 1)));
 
-// Categorías válidas en v1: los filtros del cliente están atados a estas cuatro,
-// un producto con una categoría inventada no tendría pestaña donde aparecer.
-const MENU_CATEGORIES = ['bebidas_calientes', 'bebidas_frias', 'pasteleria', 'salado'];
+// Categorías por defecto sembradas en el primer arranque (administrables desde Mostrador).
+const DEFAULT_CATEGORIES = [
+  { id: 'bebidas_calientes', label: 'Café Caliente', sortOrder: 0 },
+  { id: 'bebidas_frias', label: 'Fríos y Licuados', sortOrder: 1 },
+  { id: 'pasteleria', label: 'Pastelería', sortOrder: 2 },
+  { id: 'salado', label: 'Salado', sortOrder: 3 }
+];
 
 // Recorrido de un pedido en cocina, en orden. 'cancelado' no está: lo pone solo el Mostrador.
 const KITCHEN_FLOW = ['pendiente', 'en_preparacion', 'listo', 'entregado'];
 
-const PAYMENT_METHODS = ['efectivo', 'tarjeta'];
+const PAYMENT_METHODS = ['efectivo', 'tarjeta', 'transferencia'];
 
 // Semilla del menú para el primer arranque (y para /api/test/reset). Después de
 // sembrarse, la copia de trabajo es menuCache y la fuente durable es la tabla
@@ -220,12 +247,12 @@ const DEFAULT_MENU = [
     category: 'salado',
     image: 'chipas'
   }
-].map(item => ({ ...item, available: true }));
+].map(item => ({ ...item, available: true, imageUrl: '', modifiers: [] }));
 
 // Las lecturas y la lógica de negocio operan sobre estas estructuras en memoria;
 // cada mutación se refleja en SQLite (write-through, ver db.js), así un restart
 // del server ya no borra las mesas, pedidos ni cambios del menú.
-const persistedState = loadState(initialTables(), DEFAULT_MENU);
+const persistedState = loadState(initialTables(), DEFAULT_MENU, DEFAULT_CATEGORIES);
 let tables = persistedState.tables;
 // Mesas de una base anterior a los tokens de QR: se les genera uno al arrancar.
 tables.filter(t => !t.qrToken).forEach(t => {
@@ -234,6 +261,7 @@ tables.filter(t => !t.qrToken).forEach(t => {
 });
 let orders = persistedState.orders;
 let menuCache = persistedState.menu;
+let categoriesCache = persistedState.categories;
 
 // Solicitudes de "Llamar al Mozo" activas, indexadas por mesa: { timestamp, resolved, resolvedAt }.
 // Mientras sigue sin atender, se bloquea cualquier duplicado sin importar el tiempo transcurrido.
@@ -274,18 +302,59 @@ const getMenuItem = (productId) => menuCache.find(m => m.id === productId);
 // del menú después — si no, editar un pedido con un producto discontinuado lo haría
 // desaparecer en silencio (y con un solo item, cancelaría el pedido entero). Solo los
 // items nuevos se validan estrictamente contra el menú vigente y su disponibilidad.
+const modKeyOf = (mods) =>
+  Array.isArray(mods)
+    ? mods.map(m => (typeof m === 'string' ? m : m?.name)).filter(Boolean).sort().join('|')
+    : '';
+
 const sanitizeItems = (rawItems, previousItems = []) => {
   if (!Array.isArray(rawItems)) return [];
   return rawItems.reduce((acc, item) => {
     const quantity = Math.floor(Number(item?.quantity));
     if (!Number.isFinite(quantity) || quantity <= 0) return acc;
 
-    const existing = previousItems.find(i => i.productId === item?.productId);
+    const requestedModKey = modKeyOf(item?.modifiers);
+    const existing =
+      previousItems.find(i => i.productId === item?.productId && modKeyOf(i.modifiers) === requestedModKey) ||
+      (!item?.modifiers ? previousItems.find(i => i.productId === item?.productId) : null);
     const menuItem = getMenuItem(item?.productId);
+
     if (existing) {
-      acc.push({ productId: existing.productId, name: existing.name, price: existing.price, quantity });
+      const entry = {
+        productId: existing.productId,
+        name: existing.name,
+        price: existing.price,
+        quantity
+      };
+      if (Array.isArray(existing.modifiers) && existing.modifiers.length > 0) {
+        entry.modifiers = existing.modifiers;
+      }
+      acc.push(entry);
     } else if (menuItem?.available) {
-      acc.push({ productId: menuItem.id, name: menuItem.name, price: menuItem.price, quantity });
+      const allowedMods = Array.isArray(menuItem.modifiers) ? menuItem.modifiers : [];
+      const selectedMods = [];
+      if (Array.isArray(item?.modifiers) && allowedMods.length > 0) {
+        const seen = new Set();
+        for (const rawMod of item.modifiers) {
+          const modName = typeof rawMod === 'string' ? rawMod.trim() : typeof rawMod?.name === 'string' ? rawMod.name.trim() : '';
+          if (!modName) continue;
+          const matched = allowedMods.find(m => m.name === modName);
+          if (!matched || seen.has(matched.name)) continue;
+          seen.add(matched.name);
+          selectedMods.push({ name: matched.name, price: matched.price });
+        }
+      }
+      const modsExtra = selectedMods.reduce((s, m) => s + m.price, 0);
+      const entry = {
+        productId: menuItem.id,
+        name: menuItem.name,
+        price: menuItem.price + modsExtra,
+        quantity
+      };
+      if (selectedMods.length > 0) {
+        entry.modifiers = selectedMods;
+      }
+      acc.push(entry);
     }
     return acc;
   }, []);
@@ -294,12 +363,40 @@ const sanitizeItems = (rawItems, previousItems = []) => {
 // Valida y normaliza los campos de un producto del menú que manda el mostrador.
 // Devuelve null si algo es inválido (nombre vacío, precio no positivo, categoría
 // desconocida): la validación visual del formulario no exime a la del server.
-const sanitizeMenuFields = ({ name, description, price, category, image } = {}) => {
+const sanitizeMenuFields = ({ name, description, price, category, image, imageUrl, modifiers } = {}) => {
   const cleanName = typeof name === 'string' ? name.trim() : '';
   const numPrice = Number(price);
-  if (!cleanName || !Number.isFinite(numPrice) || numPrice <= 0 || !MENU_CATEGORIES.includes(category)) {
+  const validCategories = categoriesCache.map(c => c.id);
+  if (!cleanName || !Number.isFinite(numPrice) || numPrice <= 0 || !validCategories.includes(category)) {
     return null;
   }
+
+  let cleanImageUrl = '';
+  if (imageUrl !== undefined && imageUrl !== null) {
+    if (typeof imageUrl !== 'string') return null;
+    const trimmed = imageUrl.trim();
+    if (trimmed !== '') {
+      const validPrefix = trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('/');
+      if (!validPrefix || trimmed.length > 500) return null;
+      cleanImageUrl = trimmed;
+    }
+  }
+
+  const cleanModifiers = [];
+  if (modifiers !== undefined) {
+    if (!Array.isArray(modifiers)) return null;
+    const seen = new Set();
+    for (const mod of modifiers.slice(0, 15)) {
+      const modName = typeof mod?.name === 'string' ? mod.name.trim() : '';
+      const modPrice = Number(mod?.price);
+      if (!modName || !Number.isFinite(modPrice) || modPrice < 0) return null;
+      const key = modName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleanModifiers.push({ name: modName.slice(0, 60), price: modPrice });
+    }
+  }
+
   return {
     name: cleanName,
     description: typeof description === 'string' ? description.trim() : '',
@@ -307,7 +404,9 @@ const sanitizeMenuFields = ({ name, description, price, category, image } = {}) 
     category,
     // El icono se elige por nombre; para productos nuevos sin icono propio se usa
     // uno genérico (el cliente igual renderiza por categoría, ver ClientView).
-    image: (typeof image === 'string' && image.trim()) || 'coffee'
+    image: (typeof image === 'string' && image.trim()) || 'coffee',
+    imageUrl: cleanImageUrl,
+    modifiers: cleanModifiers
   };
 };
 
@@ -338,7 +437,10 @@ const recomputeTableTotal = (tableId) => {
 
   // Si se cancela el único pedido pendiente, la mesa no puede quedar mostrando
   // "pedido pendiente"/"comiendo" fantasma con $0 y ningún pedido real detrás.
-  if (activeOrders.length === 0 && (table.status === 'pedido_pendiente' || table.status === 'comiendo')) {
+  if (
+    activeOrders.length === 0 &&
+    (table.status === 'pedido_pendiente' || table.status === 'comiendo' || isBillRequested(table))
+  ) {
     table.status = 'libre';
     table.currentOrderId = null;
     table.paymentMethod = null;
@@ -411,12 +513,22 @@ const applyCounterCorrection = (order) => {
 
   broadcastOrders();
   broadcastTables();
-  io.to(`table-${order.tableId}`).emit('order-status-changed', order);
-  io.to(`table-${order.tableId}`).emit('table-state', table);
+  if (table) {
+    io.to(`table-${order.tableId}`).emit('order-status-changed', order);
+    io.to(`table-${order.tableId}`).emit('table-state', table);
+  }
   io.to('kitchen').emit('order-modified', { order, reason: order.archived ? 'cancelled' : 'edited' });
 };
 
 // --- ENDPOINTS HTTP ---
+
+// Configuración pública del local (nombre y categorías activas)
+app.get('/api/config', (req, res) => {
+  res.json({
+    shopName: getShopConfig('shopName') || process.env.SHOP_NAME || 'CAFÉ PREMIUM',
+    categories: categoriesCache
+  });
+});
 
 // Obtener menú (incluye los agotados: el cliente los muestra como "Agotado")
 app.get('/api/menu', (req, res) => {
@@ -425,17 +537,34 @@ app.get('/api/menu', (req, res) => {
 
 // Login de personal (cocina/mostrador). Devuelve un token de sesión de larga duración
 // que el frontend guarda en localStorage para no pedir contraseña en cada carga.
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', loginRateLimit, (req, res) => {
   const { role, password } = req.body || {};
   if (!ROLE_PASSWORDS[role]) {
     return res.status(400).json({ error: 'Rol inválido' });
   }
-  if (password !== ROLE_PASSWORDS[role]) {
+  if (!timingSafeEqualStr(password, ROLE_PASSWORDS[role])) {
     return res.status(401).json({ error: 'Contraseña incorrecta' });
   }
-  const token = crypto.randomUUID();
-  validTokens[role].add(token);
+  const token = sessionStore.issue(role);
   res.json({ token });
+});
+
+// Cierre de sesión explícito: revoca el token en memoria.
+app.post('/api/auth/logout', (req, res) => {
+  const token = (req.headers.authorization || '').replace('Bearer ', '');
+  if (token) sessionStore.revoke(token);
+  res.json({ ok: true });
+});
+
+// Historial de cierres de caja y resumen de la caja actual (solo mostrador).
+app.get('/api/closures', requireStaffAuth, (req, res) => {
+  if (req.staffRole !== 'counter') {
+    return res.status(403).json({ error: 'Acceso denegado' });
+  }
+  res.json({
+    currentSummary: getCurrentRegisterSummary(),
+    closures: getRegisterClosures()
+  });
 });
 
 // Obtener estado inicial de mesas y pedidos activos (requiere sesión de personal)
@@ -473,8 +602,9 @@ const resetToSeed = ({ keepQrTokens = false, enableTables = false } = {}) => {
   });
   orders = [];
   menuCache = JSON.parse(JSON.stringify(DEFAULT_MENU));
+  categoriesCache = JSON.parse(JSON.stringify(DEFAULT_CATEGORIES));
   activeAssistanceRequests.clear();
-  resetState(tables, DEFAULT_MENU);
+  resetState(tables, DEFAULT_MENU, DEFAULT_CATEGORIES);
 };
 
 // Solo para los tests E2E. No existe si NODE_ENV=production, para no exponerlo en un
@@ -540,7 +670,7 @@ io.on('connection', (socket) => {
     if (typeof role !== 'string') return;
 
     if (role === 'kitchen' || role === 'counter') {
-      if (!validTokens[role].has(token)) {
+      if (!sessionStore.has(role, token)) {
         socket.emit('auth-error', { role });
         return;
       }
@@ -588,6 +718,7 @@ io.on('connection', (socket) => {
   // tener ya en preparación o listo, y esos items nuevos nunca se preparaban).
   // Las correcciones de un pedido quedan del lado del Mostrador (edit-order/cancel-order).
   socket.on('new-order', (orderData = {}) => {
+    if (!clientEventLimiter.allow(socket.id).allowed) return;
     // La mesa es la de la conexión, no el tableId del payload: antes, desde las devtools,
     // la mesa 3 podía pedir a nombre de la 7. También cubre las mesas dadas de baja: un
     // QR viejo no puede generar pedidos huérfanos que cocina prepararía para nadie.
@@ -603,29 +734,37 @@ io.on('connection', (socket) => {
       id: `ord-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       tableId,
       items,
-      notes: notes || '',
+      notes: sanitizeNotes(notes),
       status: 'pendiente',
       archived: false, // se marca true recién cuando se cierra/cobra la mesa (close-table)
-      createdAt: new Date().toISOString()
+      createdAt: new Date().toISOString(),
+      source: 'qr'
     };
-    
-    orders.push(newOrder);
 
     // Si la mesa ya había pedido la cuenta, pedir algo más la cancela: el consumo sigue
     // sumando y la cuenta se vuelve a pedir cuando terminen (con su método de pago).
     const billCancelled = isBillRequested(table);
+    const prevTable = { ...table };
 
     // Actualizar estado de la mesa
     table.status = 'pedido_pendiente';
     table.currentOrderId = newOrder.id;
     table.total += itemsTotal(items);
     if (billCancelled) table.paymentMethod = null;
-    if (paymentMethod) table.paymentMethod = paymentMethod;
+    if (paymentMethod && PAYMENT_METHODS.includes(paymentMethod)) table.paymentMethod = paymentMethod;
 
-    runInTransaction(() => {
-      persistOrder(newOrder);
-      persistTable(table);
-    });
+    try {
+      runInTransaction(() => {
+        persistOrder(newOrder);
+        persistTable(table);
+      });
+    } catch (err) {
+      Object.assign(table, prevTable);
+      console.error('[new-order] Error al persistir pedido:', err);
+      return;
+    }
+
+    orders.push(newOrder);
 
     // Notificar a cocina, mostrador y a la mesa correspondiente
     io.to('kitchen').emit('order-received', newOrder);
@@ -635,6 +774,114 @@ io.on('connection', (socket) => {
     broadcastTables();
     io.to(`table-${tableId}`).emit('table-state', table);
     io.to(`table-${tableId}`).emit('order-status-changed', newOrder);
+  });
+
+  // Evento: Crear pedido manual desde el Mostrador (para una mesa o para llevar 'takeaway').
+  staffOn('counter', 'counter-create-order', ({ tableId: rawTableId, items: rawItems, notes } = {}) => {
+    const items = sanitizeItems(rawItems);
+    if (items.length === 0) return;
+
+    const cleanNotes = sanitizeNotes(notes);
+    const targetId = String(rawTableId ?? '');
+
+    if (targetId === 'takeaway') {
+      const newOrder = {
+        id: `ord-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        tableId: 'takeaway',
+        items,
+        notes: cleanNotes,
+        status: 'pendiente',
+        archived: false,
+        createdAt: new Date().toISOString(),
+        source: 'counter'
+      };
+
+      try {
+        runInTransaction(() => {
+          persistOrder(newOrder);
+        });
+      } catch (err) {
+        console.error('[counter-create-order] Error al persistir pedido takeaway:', err);
+        return;
+      }
+
+      orders.push(newOrder);
+      io.to('kitchen').emit('order-received', newOrder);
+      io.to('counter').emit('order-received-counter', newOrder);
+      broadcastOrders();
+      return;
+    }
+
+    const table = findTable(targetId);
+    if (!table) return;
+
+    const newOrder = {
+      id: `ord-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      tableId: table.id,
+      items,
+      notes: cleanNotes,
+      status: 'pendiente',
+      archived: false,
+      createdAt: new Date().toISOString(),
+      source: 'counter'
+    };
+
+    const billCancelled = isBillRequested(table);
+    const prevTable = { ...table };
+
+    table.status = 'pedido_pendiente';
+    table.currentOrderId = newOrder.id;
+    table.total += itemsTotal(items);
+    if (!table.enabled) {
+      table.enabled = true;
+      table.blockOnClose = false;
+    }
+    if (billCancelled) table.paymentMethod = null;
+
+    try {
+      runInTransaction(() => {
+        persistOrder(newOrder);
+        persistTable(table);
+      });
+    } catch (err) {
+      Object.assign(table, prevTable);
+      console.error('[counter-create-order] Error al persistir pedido de mesa:', err);
+      return;
+    }
+
+    orders.push(newOrder);
+
+    io.to('kitchen').emit('order-received', newOrder);
+    io.to('counter').emit('order-received-counter', newOrder);
+    if (billCancelled) io.to('counter').emit('bill-cancelled', { tableId: table.id });
+    broadcastOrders();
+    broadcastTables();
+    io.to(`table-${table.id}`).emit('table-state', table);
+    io.to(`table-${table.id}`).emit('order-status-changed', newOrder);
+  });
+
+  // Evento: Cobrar y archivar un pedido para llevar ('takeaway') desde el Mostrador.
+  staffOn('counter', 'close-takeaway-order', ({ orderId, paymentMethod = 'efectivo', discount = 0, discountReason = '' } = {}) => {
+    const order = orders.find(o => o.id === orderId);
+    if (!order || order.tableId !== 'takeaway' || order.archived || order.status === 'cancelado') return;
+
+    const finalMethod = PAYMENT_METHODS.includes(paymentMethod) ? paymentMethod : 'efectivo';
+    const orderGross = itemsTotal(order.items);
+    const numDiscount = Number(discount);
+    const cleanDiscount =
+      Number.isFinite(numDiscount) && numDiscount >= 0 && numDiscount <= orderGross ? numDiscount : 0;
+    const cleanReason = sanitizeNotes(discountReason, 120);
+
+    order.status = 'entregado';
+    order.archived = true;
+    order.closedAt = new Date().toISOString();
+    order.paymentMethod = finalMethod;
+    order.discount = cleanDiscount;
+    order.discountReason = cleanReason;
+
+    persistOrder(order);
+    broadcastOrders();
+    io.to('counter').emit('daily-sales-updated', getDailySalesTotal());
   });
 
   // Evento: Actualizar estado del pedido (desde Cocina)
@@ -661,16 +908,19 @@ io.on('connection', (socket) => {
     // Notificar a todos los canales relevantes
     broadcastOrders();
     broadcastTables();
-    io.to(`table-${order.tableId}`).emit('order-status-changed', order);
-    if (table) io.to(`table-${order.tableId}`).emit('table-state', table);
+    if (table) {
+      io.to(`table-${order.tableId}`).emit('order-status-changed', order);
+      io.to(`table-${order.tableId}`).emit('table-state', table);
+    }
   });
 
   // Evento: Corregir un pedido desde el Mostrador (error humano, antes de cobrar).
   // Reemplaza la lista de items completa (permite sacar, cambiar cantidad y agregar).
-  // Solo mientras cocina no lo empezó a preparar, para no confundir al cocinero.
-  staffOn('counter', 'edit-order', ({ orderId, items: rawItems }) => {
+  // Por defecto solo mientras cocina no lo empezó a preparar; con force: true permite
+  // corregir pedidos no archivados en cualquier estado.
+  staffOn('counter', 'edit-order', ({ orderId, items: rawItems, force = false } = {}) => {
     const order = orders.find(o => o.id === orderId);
-    if (!order || order.archived || order.status !== 'pendiente') return;
+    if (!order || order.archived || (order.status !== 'pendiente' && !force)) return;
 
     // Conserva los items ya pedidos aunque el producto se haya agotado/borrado del
     // menú después (ver sanitizeItems).
@@ -688,9 +938,9 @@ io.on('connection', (socket) => {
   });
 
   // Evento: Cancelar un pedido completo desde el Mostrador (mismas reglas que edit-order).
-  staffOn('counter', 'cancel-order', ({ orderId }) => {
+  staffOn('counter', 'cancel-order', ({ orderId, force = false } = {}) => {
     const order = orders.find(o => o.id === orderId);
-    if (!order || order.archived || order.status !== 'pendiente') return;
+    if (!order || order.archived || (order.status !== 'pendiente' && !force)) return;
 
     order.status = 'cancelado';
     order.archived = true;
@@ -699,6 +949,7 @@ io.on('connection', (socket) => {
 
   // Evento: Solicitar cierre de cuenta (desde Cliente)
   socket.on('request-bill', ({ paymentMethod } = {}) => {
+    if (!clientEventLimiter.allow(socket.id).allowed) return;
     const table = getSocketTable(socket);
     if (!table) return;
     const tableId = table.id;
@@ -724,6 +975,7 @@ io.on('connection', (socket) => {
   // Siempre responde assistance-ack al cliente que pidió: antes el rechazo por cooldown
   // era silencioso y la UI quedaba en "Mozo en camino..." 60s sin ningún llamado real.
   socket.on('request-assistance', () => {
+    if (!clientEventLimiter.allow(socket.id).allowed) return;
     const table = getSocketTable(socket);
     if (!table) return;
     // Con la mesa bloqueada (siempre vacía) un link filtrado no sirve para llamar al
@@ -863,30 +1115,44 @@ io.on('connection', (socket) => {
   });
 
   // Evento: Confirmar cobro y liberar mesa (desde Mostrador/Caja)
-  staffOn('counter', 'close-table', ({ tableId: rawTableId }) => {
+  staffOn('counter', 'close-table', ({ tableId: rawTableId, paymentMethod, discount = 0, discountReason = '' } = {}) => {
     const tableId = String(rawTableId);
     const tableIndex = tables.findIndex(t => t.id === tableId);
     if (tableIndex === -1) return;
 
-    // Marcar los pedidos de esa mesa como entregados y archivados (mesa cobrada),
+    const previous = tables[tableIndex];
+    const finalMethod = PAYMENT_METHODS.includes(paymentMethod)
+      ? paymentMethod
+      : (previous.paymentMethod || 'efectivo');
+    const numDiscount = Number(discount);
+    const cleanDiscount =
+      Number.isFinite(numDiscount) && numDiscount >= 0 && numDiscount <= previous.total ? numDiscount : 0;
+    const cleanReason = sanitizeNotes(discountReason, 120);
+
+    // Marcar los pedidos activos de esa mesa como entregados y archivados (mesa cobrada),
     // sellando el momento del cobro (closedAt) para la "Caja del Día". Los pedidos
     // cancelados no se tocan: nunca se cobraron, no pueden "resucitar" a entregado
     // ni contar como venta (antes este forEach los pisaba, inflando la caja).
     const closedAt = new Date().toISOString();
     const closedOrders = [];
     orders.forEach(o => {
-      if (o.tableId === tableId && o.status !== 'cancelado') {
+      if (o.tableId === tableId && !o.archived && o.status !== 'cancelado') {
         o.status = 'entregado';
         o.archived = true;
         o.closedAt = closedAt;
+        o.paymentMethod = finalMethod;
         closedOrders.push(o);
       }
+    });
+
+    closedOrders.forEach((o, idx) => {
+      o.discount = idx === 0 ? cleanDiscount : 0;
+      o.discountReason = idx === 0 ? cleanReason : '';
     });
 
     // Resetear mesa a valores iniciales. El token se conserva: el QR impreso en la
     // mesa tiene que seguir sirviendo para los próximos clientes. Si el Mostrador
     // pidió bloquearla mientras tenía clientes (o se cerró el día), se bloquea ahora.
-    const previous = tables[tableIndex];
     tables[tableIndex] = {
       id: tableId,
       status: 'libre',
@@ -945,7 +1211,11 @@ io.on('connection', (socket) => {
   staffOn('counter', 'menu-update', (data = {}) => {
     const item = menuCache.find(m => m.id === data.id);
     if (!item) return;
-    const fields = sanitizeMenuFields(data);
+    const fields = sanitizeMenuFields({
+      ...data,
+      imageUrl: data.imageUrl === undefined ? item.imageUrl : data.imageUrl,
+      modifiers: data.modifiers === undefined ? item.modifiers : data.modifiers
+    });
     if (!fields) return;
 
     // Si el payload no trae available (edición de datos solamente), se conserva el
@@ -965,6 +1235,53 @@ io.on('connection', (socket) => {
     menuCache = menuCache.filter(m => m.id !== id);
     deleteMenuItem(id);
     io.emit('menu-updated', menuCache);
+  });
+
+  // --- CATEGORÍAS DINÁMICAS Y CONFIGURACIÓN DEL LOCAL (desde Mostrador) ---
+
+  staffOn('counter', 'category-add', ({ label } = {}) => {
+    const cleanLabel = typeof label === 'string' ? label.trim().slice(0, 40) : '';
+    if (!cleanLabel) return;
+
+    const baseSlug =
+      cleanLabel
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'categoria';
+
+    let slug = baseSlug;
+    let suffix = 2;
+    while (categoriesCache.some(c => c.id === slug)) {
+      slug = `${baseSlug}_${suffix++}`;
+    }
+
+    const sortOrder =
+      categoriesCache.length > 0 ? Math.max(...categoriesCache.map(c => c.sortOrder || 0)) + 1 : 0;
+    const newCat = { id: slug, label: cleanLabel, sortOrder };
+    persistCategory(newCat);
+    categoriesCache.push(newCat);
+    io.emit('categories-updated', categoriesCache);
+  });
+
+  staffOn('counter', 'category-delete', ({ id } = {}) => {
+    if (typeof id !== 'string') return;
+    if (categoriesCache.length <= 1) return;
+    if (!categoriesCache.some(c => c.id === id)) return;
+    if (menuCache.some(m => m.category === id)) return;
+
+    deleteCategory(id);
+    categoriesCache = categoriesCache.filter(c => c.id !== id);
+    io.emit('categories-updated', categoriesCache);
+  });
+
+  staffOn('counter', 'update-shop-config', ({ shopName } = {}) => {
+    const cleanName = typeof shopName === 'string' ? shopName.trim().slice(0, 60) : '';
+    if (!cleanName) return;
+
+    setShopConfig('shopName', cleanName);
+    io.emit('config-updated', { shopName: cleanName });
   });
 
   // Evento: Cerrar la caja (desde Mostrador). Registra un cierre en el histórico con
@@ -994,9 +1311,38 @@ if (DEMO_MODE) {
     const idleMs = Date.now() - lastDemoActivityAt;
     if (lastDemoActivityAt > lastDemoResetAt && idleMs > DEMO_IDLE_MINUTES * 60_000) resetDemo();
   }, 60_000).unref();
+} else {
+  scheduleDailyBackup(db, DB_PATH);
 }
 
 const PORT = process.env.PORT || 3001;
 httpServer.listen(PORT, () => {
   console.log(`Servidor de la cafetería corriendo en http://localhost:${PORT}`);
 });
+
+let shuttingDown = false;
+const shutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Recibido ${signal}, cerrando servidor...`);
+  io.close();
+  httpServer.close(() => {
+    try {
+      db.close();
+    } catch (err) {
+      console.error('Error al cerrar SQLite:', err?.message || err);
+    }
+    process.exit(0);
+  });
+  setTimeout(() => {
+    try {
+      db.close();
+    } catch {
+      // Ignorar si ya estaba cerrada
+    }
+    process.exit(0);
+  }, 5000).unref();
+};
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

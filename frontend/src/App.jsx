@@ -19,6 +19,7 @@ export default function App() {
   // Contraseñas de la demo pública ({ credentials, idleResetMinutes }). null si el
   // backend no corre en modo demo.
   const [demoInfo, setDemoInfo] = useState(null);
+  const [shopName, setShopName] = useState(import.meta.env.VITE_SHOP_NAME || 'CAFÉ PREMIUM');
   const [socket, setSocket] = useState(null);
   const [isConnected, setIsConnected] = useState(false);
   const kitchenAuth = useStaffAuth('kitchen');
@@ -69,9 +70,11 @@ export default function App() {
     newSocket.on('demo-reset', () => window.location.reload());
 
     setSocket(newSocket);
-    // Referencia global para los tests E2E (simulan cortes y reconexiones de socket
+    // Referencia global solo en desarrollo/tests E2E (simulan cortes y reconexiones de socket
     // llamando a __socket.disconnect()/connect() desde la página).
-    window.__socket = newSocket;
+    if (import.meta.env.DEV) {
+      window.__socket = newSocket;
+    }
 
     return () => {
       newSocket.close();
@@ -129,6 +132,24 @@ export default function App() {
       .then(setDemoInfo);
   }, []);
 
+  useEffect(() => {
+    if (import.meta.env.VITE_SHOP_NAME) {
+      document.title = import.meta.env.VITE_SHOP_NAME;
+    }
+    let cancelled = false;
+    fetch(`${BACKEND_URL}/api/config`)
+      .then(res => (res.ok ? res.json() : null))
+      .catch(() => null)
+      .then(cfg => {
+        if (!cancelled && cfg?.shopName && typeof cfg.shopName === 'string' && cfg.shopName.trim()) {
+          const name = cfg.shopName.trim();
+          setShopName(name);
+          document.title = name;
+        }
+      });
+    return () => { cancelled = true; };
+  }, []);
+
   // Se recargan cada vez que se vuelve al portal: el mostrador puede haber agregado,
   // quitado mesas o regenerado un QR mientras tanto.
   useEffect(() => {
@@ -141,13 +162,20 @@ export default function App() {
     return () => { cancelled = true; };
   }, [view]);
 
+  const canNavigateToPortal = view !== 'client' || Boolean(demoInfo);
+  const [logoHighlight, ...logoRest] = shopName.trim().split(/\s+/);
+
   return (
     <div className="app-container">
       {/* Universal Header */}
       <header className="header">
-        <div className="logo" onClick={() => navigateTo('portal')} style={{ cursor: 'pointer' }}>
+        <div
+          className="logo"
+          onClick={canNavigateToPortal ? () => navigateTo('portal') : undefined}
+          style={canNavigateToPortal ? { cursor: 'pointer' } : undefined}
+        >
           <Coffee style={{ color: 'var(--accent-gold)' }} />
-          <span>CAFÉ</span> PREMIUM
+          <span>{logoHighlight}</span>{logoRest.length > 0 ? ` ${logoRest.join(' ')}` : ''}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
@@ -172,7 +200,7 @@ export default function App() {
             {isConnected ? 'Servidor Conectado' : 'Sin Conexión'}
           </span>
 
-          {view !== 'portal' && (
+          {view !== 'portal' && canNavigateToPortal && (
             <button 
               className="btn-secondary" 
               style={{ padding: '6px 12px', fontSize: '0.8rem', borderRadius: '8px' }}

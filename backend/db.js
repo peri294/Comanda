@@ -9,11 +9,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_DB_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'data', 'cafeteria.db');
-const DB_PATH = process.env.DB_PATH || DEFAULT_DB_PATH;
+export const DB_PATH = process.env.DB_PATH || DEFAULT_DB_PATH;
 
 mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
-const db = new DatabaseSync(DB_PATH);
+export const db = new DatabaseSync(DB_PATH);
 
 // WAL: escrituras rápidas sin bloquear lecturas; suficiente durabilidad para este uso.
 db.exec('PRAGMA journal_mode = WAL;');
@@ -35,18 +35,22 @@ db.exec(`
   );
 
   CREATE TABLE IF NOT EXISTS orders (
-    id         TEXT PRIMARY KEY,
-    table_id   TEXT NOT NULL,
+    id              TEXT PRIMARY KEY,
+    table_id        TEXT NOT NULL,
     -- Items como JSON embebido: siempre se leen/escriben en bloque junto al pedido y
     -- sanitizeItems() ya garantiza su estructura al entrar. Una tabla order_items
     -- separada obligaría a joins y sincronización extra sin ninguna consulta que lo
     -- justifique hoy (si algún día hay reportes por producto, existe json_each()).
-    items      TEXT NOT NULL,
-    notes      TEXT NOT NULL DEFAULT '',
-    status     TEXT NOT NULL,
-    archived   INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    closed_at  TEXT
+    items           TEXT NOT NULL,
+    notes           TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL,
+    archived        INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    closed_at       TEXT,
+    payment_method  TEXT,
+    discount        REAL NOT NULL DEFAULT 0,
+    discount_reason TEXT NOT NULL DEFAULT '',
+    source          TEXT NOT NULL DEFAULT 'qr'
   );
 
   -- Menú administrable desde el Mostrador. 'available' permite apagar un producto
@@ -60,7 +64,9 @@ db.exec(`
     price       REAL NOT NULL,
     category    TEXT NOT NULL,
     image       TEXT NOT NULL,
-    available   INTEGER NOT NULL DEFAULT 1
+    available   INTEGER NOT NULL DEFAULT 1,
+    image_url   TEXT NOT NULL DEFAULT '',
+    modifiers   TEXT NOT NULL DEFAULT '[]'
   );
 
   CREATE TABLE IF NOT EXISTS assistance_requests (
@@ -76,7 +82,19 @@ db.exec(`
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     closed_at    TEXT NOT NULL,
     total        REAL NOT NULL,
-    orders_count INTEGER NOT NULL
+    orders_count INTEGER NOT NULL,
+    by_method    TEXT NOT NULL DEFAULT '{}'
+  );
+
+  CREATE TABLE IF NOT EXISTS categories (
+    id         TEXT PRIMARY KEY,
+    label      TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS shop_config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
   );
 `);
 
@@ -93,6 +111,13 @@ addColumnIfMissing('orders', 'closed_at', 'TEXT');
 addColumnIfMissing('tables', 'qr_token', 'TEXT');
 addColumnIfMissing('tables', 'enabled', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('tables', 'block_on_close', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('menu', 'image_url', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('menu', 'modifiers', "TEXT NOT NULL DEFAULT '[]'");
+addColumnIfMissing('orders', 'payment_method', 'TEXT');
+addColumnIfMissing('orders', 'discount', 'REAL NOT NULL DEFAULT 0');
+addColumnIfMissing('orders', 'discount_reason', "TEXT NOT NULL DEFAULT ''");
+addColumnIfMissing('orders', 'source', "TEXT NOT NULL DEFAULT 'qr'");
+addColumnIfMissing('register_closures', 'by_method', "TEXT NOT NULL DEFAULT '{}'");
 
 // --- PREPARED STATEMENTS ---
 
@@ -110,14 +135,21 @@ const upsertTableStmt = db.prepare(`
 `);
 
 const upsertOrderStmt = db.prepare(`
-  INSERT INTO orders (id, table_id, items, notes, status, archived, created_at, closed_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO orders (
+    id, table_id, items, notes, status, archived, created_at, closed_at,
+    payment_method, discount, discount_reason, source
+  )
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(id) DO UPDATE SET
     items = excluded.items,
     notes = excluded.notes,
     status = excluded.status,
     archived = excluded.archived,
-    closed_at = excluded.closed_at
+    closed_at = excluded.closed_at,
+    payment_method = excluded.payment_method,
+    discount = excluded.discount,
+    discount_reason = excluded.discount_reason,
+    source = excluded.source
 `);
 
 const upsertAssistanceStmt = db.prepare(`
@@ -130,23 +162,52 @@ const upsertAssistanceStmt = db.prepare(`
 `);
 
 const upsertMenuStmt = db.prepare(`
-  INSERT INTO menu (id, name, description, price, category, image, available)
-  VALUES (?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO menu (id, name, description, price, category, image, available, image_url, modifiers)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(id) DO UPDATE SET
     name = excluded.name,
     description = excluded.description,
     price = excluded.price,
     category = excluded.category,
     image = excluded.image,
-    available = excluded.available
+    available = excluded.available,
+    image_url = excluded.image_url,
+    modifiers = excluded.modifiers
+`);
+
+const upsertCategoryStmt = db.prepare(`
+  INSERT INTO categories (id, label, sort_order)
+  VALUES (?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    label = excluded.label,
+    sort_order = excluded.sort_order
+`);
+
+const getShopConfigStmt = db.prepare('SELECT value FROM shop_config WHERE key = ?');
+const upsertShopConfigStmt = db.prepare(`
+  INSERT INTO shop_config (key, value)
+  VALUES (?, ?)
+  ON CONFLICT(key) DO UPDATE SET value = excluded.value
 `);
 
 const deleteAssistanceStmt = db.prepare('DELETE FROM assistance_requests WHERE table_id = ?');
 const deleteTableStmt = db.prepare('DELETE FROM tables WHERE id = ?');
 const deleteMenuStmt = db.prepare('DELETE FROM menu WHERE id = ?');
-const insertClosureStmt = db.prepare('INSERT INTO register_closures (closed_at, total, orders_count) VALUES (?, ?, ?)');
+const deleteCategoryStmt = db.prepare('DELETE FROM categories WHERE id = ?');
+const insertClosureStmt = db.prepare(
+  'INSERT INTO register_closures (closed_at, total, orders_count, by_method) VALUES (?, ?, ?, ?)'
+);
 
 // --- CONVERSIÓN FILA <-> OBJETO ---
+
+const safeParseJson = (raw, fallback) => {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+};
 
 const rowToTable = (row) => ({
   id: row.id,
@@ -159,15 +220,20 @@ const rowToTable = (row) => ({
   blockOnClose: Boolean(row.block_on_close)
 });
 
-const rowToMenuItem = (row) => ({
-  id: row.id,
-  name: row.name,
-  description: row.description,
-  price: row.price,
-  category: row.category,
-  image: row.image,
-  available: Boolean(row.available)
-});
+const rowToMenuItem = (row) => {
+  const parsedMods = safeParseJson(row.modifiers, []);
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    price: row.price,
+    category: row.category,
+    image: row.image,
+    available: Boolean(row.available),
+    imageUrl: row.image_url || '',
+    modifiers: Array.isArray(parsedMods) ? parsedMods : []
+  };
+};
 
 const rowToOrder = (row) => ({
   id: row.id,
@@ -177,7 +243,17 @@ const rowToOrder = (row) => ({
   status: row.status,
   archived: Boolean(row.archived),
   createdAt: row.created_at,
-  closedAt: row.closed_at
+  closedAt: row.closed_at,
+  paymentMethod: row.payment_method || null,
+  discount: row.discount || 0,
+  discountReason: row.discount_reason || '',
+  source: row.source || 'qr'
+});
+
+const rowToCategory = (row) => ({
+  id: row.id,
+  label: row.label,
+  sortOrder: row.sort_order
 });
 
 // --- API DEL MÓDULO ---
@@ -209,7 +285,11 @@ export const persistOrder = (order) => {
     order.status,
     order.archived ? 1 : 0,
     order.createdAt,
-    order.closedAt || null
+    order.closedAt || null,
+    order.paymentMethod || null,
+    Number.isFinite(order.discount) ? order.discount : 0,
+    order.discountReason || '',
+    order.source || 'qr'
   );
 };
 
@@ -233,7 +313,9 @@ export const persistMenuItem = (item) => {
     item.price,
     item.category,
     item.image,
-    item.available ? 1 : 0
+    item.available ? 1 : 0,
+    item.imageUrl || '',
+    JSON.stringify(Array.isArray(item.modifiers) ? item.modifiers : [])
   );
 };
 
@@ -241,11 +323,28 @@ export const deleteMenuItem = (id) => {
   deleteMenuStmt.run(id);
 };
 
+export const persistCategory = (cat) => {
+  upsertCategoryStmt.run(cat.id, cat.label, Number.isFinite(cat.sortOrder) ? cat.sortOrder : 0);
+};
+
+export const deleteCategory = (id) => {
+  deleteCategoryStmt.run(id);
+};
+
+export const getShopConfig = (key) => {
+  const row = getShopConfigStmt.get(key);
+  return row ? row.value : null;
+};
+
+export const setShopConfig = (key, value) => {
+  upsertShopConfigStmt.run(key, String(value));
+};
+
 // Carga el estado persistido a memoria. Si la base está vacía (primer arranque),
 // la siembra con las mesas iniciales. Los pedidos ya archivados (mesa cobrada o
 // pedido cancelado) quedan en la base como historial pero no se cargan: ningún
 // flujo los lee después de archivar, y así la memoria no crece sin límite.
-export const loadState = (initialTables, defaultMenu) => {
+export const loadState = (initialTables, defaultMenu, defaultCategories = []) => {
   const { n } = db.prepare('SELECT COUNT(*) AS n FROM tables').get();
   if (n === 0) {
     runInTransaction(() => initialTables.forEach(persistTable));
@@ -258,11 +357,17 @@ export const loadState = (initialTables, defaultMenu) => {
     runInTransaction(() => defaultMenu.forEach(persistMenuItem));
   }
 
+  const { c } = db.prepare('SELECT COUNT(*) AS c FROM categories').get();
+  if (c === 0 && Array.isArray(defaultCategories) && defaultCategories.length > 0) {
+    runInTransaction(() => defaultCategories.forEach(persistCategory));
+  }
+
   return {
     tables: db.prepare('SELECT * FROM tables ORDER BY CAST(id AS INTEGER)').all().map(rowToTable),
     // rowid preserva el orden de inserción, igual que el array en memoria.
     orders: db.prepare('SELECT * FROM orders WHERE archived = 0 ORDER BY rowid').all().map(rowToOrder),
     menu: db.prepare('SELECT * FROM menu ORDER BY rowid').all().map(rowToMenuItem),
+    categories: db.prepare('SELECT * FROM categories ORDER BY sort_order, rowid').all().map(rowToCategory),
     assistanceRequests: new Map(
       db.prepare('SELECT * FROM assistance_requests').all().map(row => [
         row.table_id,
@@ -278,16 +383,51 @@ export const loadState = (initialTables, defaultMenu) => {
 // porque ordenan lexicográficamente). Los cancelados nunca tienen closed_at, así que
 // quedan afuera. El total se suma en JS desde el JSON de items — son un puñado de
 // filas por caja y evita denormalizar un total que pueda divergir de los items.
-const salesSince = (sinceIso) => {
+export const getSalesSummarySince = (sinceIso) => {
   const rows = db
-    .prepare("SELECT items FROM orders WHERE archived = 1 AND status = 'entregado' AND closed_at > ?")
+    .prepare("SELECT items, payment_method, discount FROM orders WHERE archived = 1 AND status = 'entregado' AND closed_at > ?")
     .all(sinceIso);
+
+  let total = 0;
+  const byMethod = { efectivo: 0, tarjeta: 0, transferencia: 0 };
+  const productsMap = new Map();
+
+  for (const row of rows) {
+    const items = safeParseJson(row.items, []);
+    const orderGross = items.reduce((s, i) => s + i.price * i.quantity, 0);
+    const orderNet = Math.max(0, orderGross - (row.discount || 0));
+    total += orderNet;
+
+    const method = Object.prototype.hasOwnProperty.call(byMethod, row.payment_method)
+      ? row.payment_method
+      : 'efectivo';
+    byMethod[method] += orderNet;
+
+    for (const item of items) {
+      const existing = productsMap.get(item.name);
+      const itemRevenue = item.price * item.quantity;
+      if (existing) {
+        existing.quantity += item.quantity;
+        existing.revenue += itemRevenue;
+      } else {
+        productsMap.set(item.name, {
+          name: item.name,
+          quantity: item.quantity,
+          revenue: itemRevenue
+        });
+      }
+    }
+  }
+
+  const topProducts = Array.from(productsMap.values())
+    .sort((a, b) => b.quantity - a.quantity || b.revenue - a.revenue)
+    .slice(0, 5);
+
   return {
-    total: rows.reduce(
-      (acc, row) => acc + JSON.parse(row.items).reduce((sum, item) => sum + item.price * item.quantity, 0),
-      0
-    ),
-    ordersCount: rows.length
+    total,
+    ordersCount: rows.length,
+    byMethod,
+    topProducts
   };
 };
 
@@ -303,25 +443,46 @@ const getRegisterStartIso = () => {
   return midnight.toISOString();
 };
 
+export const getCurrentRegisterSummary = () => getSalesSummarySince(getRegisterStartIso());
+
 // "Caja del Día" que muestra el mostrador: lo cobrado desde el último cierre.
-export const getDailySalesTotal = () => salesSince(getRegisterStartIso()).total;
+export const getDailySalesTotal = () => getCurrentRegisterSummary().total;
 
 // Cierre de caja: sella lo cobrado desde el cierre anterior como una fila del
 // histórico y devuelve el resumen. La caja siguiente arranca desde este instante.
 export const closeRegister = () => {
-  const { total, ordersCount } = salesSince(getRegisterStartIso());
+  const { total, ordersCount, byMethod } = getCurrentRegisterSummary();
   const closedAt = new Date().toISOString();
-  insertClosureStmt.run(closedAt, total, ordersCount);
-  return { closedAt, total, ordersCount };
+  insertClosureStmt.run(closedAt, total, ordersCount, JSON.stringify(byMethod));
+  return { closedAt, total, ordersCount, byMethod };
+};
+
+export const getRegisterClosures = (limit = 50) => {
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 50;
+  return db
+    .prepare('SELECT id, closed_at, total, orders_count, by_method FROM register_closures ORDER BY id DESC LIMIT ?')
+    .all(safeLimit)
+    .map(row => ({
+      id: row.id,
+      closedAt: row.closed_at,
+      total: row.total,
+      ordersCount: row.orders_count,
+      byMethod: safeParseJson(row.by_method, { efectivo: 0, tarjeta: 0, transferencia: 0 })
+    }));
 };
 
 // Solo para /api/test/reset y el reset de la demo pública: vuelve la base al estado de
 // primer arranque. Borra también el historial de pedidos archivados — aceptable porque
 // en un despliegue real (producción sin DEMO_MODE) no se llama nunca.
-export const resetState = (initialTables, defaultMenu) => {
+export const resetState = (initialTables, defaultMenu, defaultCategories = []) => {
   runInTransaction(() => {
-    db.exec('DELETE FROM orders; DELETE FROM assistance_requests; DELETE FROM register_closures; DELETE FROM tables; DELETE FROM menu;');
+    db.exec(
+      'DELETE FROM orders; DELETE FROM assistance_requests; DELETE FROM register_closures; DELETE FROM tables; DELETE FROM menu; DELETE FROM categories;'
+    );
     initialTables.forEach(persistTable);
     defaultMenu.forEach(persistMenuItem);
+    if (Array.isArray(defaultCategories) && defaultCategories.length > 0) {
+      defaultCategories.forEach(persistCategory);
+    }
   });
 };

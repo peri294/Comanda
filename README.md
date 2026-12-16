@@ -10,11 +10,13 @@ Un sistema de gestión de cafetería en tiempo real con arquitectura cliente-ser
 QR Coffee Shop es un sistema integral que digitaliza el proceso de toma de pedidos. Permite a los clientes realizar pedidos desde sus mesas mediante códigos QR, mientras la cocina y el mostrador reciben actualizaciones instantáneas, eliminando cuellos de botella en la comunicación.
 
 ## 🚀 Características Principales
-* **Comunicación en Tiempo Real:** Actualizaciones inmediatas entre vistas mediante WebSockets (`Socket.io`).
-* **Menú Administrable:** El mostrador gestiona productos, precios y stock ("Agotado") desde su panel; los clientes ven los cambios al instante, sin recargar.
-* **Arquitectura Unificada:** Un único build de frontend que sirve para tres roles (Cliente, Cocina, Mostrador) mediante parámetros de consulta.
-* **UI/UX Moderna:** Diseño inspirado en *Glassmorphism* con modo oscuro nativo.
-* **Sistema de Notificaciones:** Sistema de audio sintético para alertas instantáneas en cocina y mostrador.
+* **Comunicación en Tiempo Real:** Actualizaciones inmediatas entre vistas mediante WebSockets (`Socket.io`), con timer en vivo de demora en Cocina.
+* **Pedidos QR, Manuales y Para Llevar:** Los clientes piden desde el QR de su mesa y el Mostrador puede cargar pedidos manuales para cualquier mesa o para llevar (`takeaway`).
+* **Menú Administrable Completo:** Gestión en vivo de productos, fotos reales (`imageUrl`), modificadores con recargo (validados en servidor), stock ("Agotado") y categorías dinámicas; los cambios se reflejan al instante en los celulares.
+* **Cobro, Descuentos e Historial de Cierres:** Confirmación de cobro con método de pago real (efectivo, tarjeta o transferencia), aplicación de descuentos con motivo, corrección/cancelación de pedidos en cualquier estado e historial de cierres de caja con desglose por medio de pago.
+* **Seguridad y Resiliencia en Producción:** Rate limiting HTTP y por socket, sesiones con TTL y logout explícito, aislamiento de la vista cliente y backups diarios automáticos de SQLite (`VACUUM INTO`) con retención de 7 días.
+* **Arquitectura Unificada y Branding Configurable:** Un único build de frontend que sirve los tres roles (Cliente, Cocina, Mostrador) con nombre del local personalizable.
+* **UI/UX Moderna y Alertas:** Diseño *Glassmorphism* en modo oscuro responsive y sistema de audio sintético para notificaciones en cocina y mostrador.
 
 ## 🏗️ Arquitectura
 El sistema utiliza una arquitectura cliente-servidor eficiente:
@@ -61,20 +63,26 @@ El sistema utiliza una arquitectura cliente-servidor eficiente:
 
 ## ☁️ Despliegue
 
-En producción todo corre como un solo servicio: el backend sirve el build del frontend en el mismo origen. Funciona en cualquier hosting con procesos Node persistentes y WebSockets (Render, Railway, Fly.io); no en funciones serverless.
+En producción todo corre como un solo servicio: el backend sirve el build del frontend en el mismo origen. Funciona en cualquier hosting con procesos Node persistentes, WebSockets y volumen persistente (Render, Railway, Fly.io o Docker); no en funciones serverless.
+
+Para una puesta en marcha paso a paso en una cafetería real (variables, volumen persistente para SQLite + backups, impresión de QRs y checklist operativo), consultá la guía **[DEPLOY_PILOTO.md](DEPLOY_PILOTO.md)**. El repositorio incluye además `Dockerfile`, `.dockerignore` y `render.yaml` listos para producción con disco persistente, y una plantilla de entorno en `.env.example`.
 
 ```bash
 npm run build   # instala dependencias y compila el frontend
 npm start       # levanta el server (usa PORT si el hosting la define)
 ```
 
+Variables de entorno principales (ver plantilla completa en `.env.example`):
+
 | Variable | Uso |
 | --- | --- |
 | `NODE_ENV=production` | Desactiva los endpoints de test y el CORS abierto. |
 | `KITCHEN_PASSWORD` / `COUNTER_PASSWORD` | Contraseñas del personal. Obligatorias en producción salvo en modo demo. |
+| `SHOP_NAME` | Nombre del local servido por `/api/config` (si no se sobreescribió desde el Mostrador). |
+| `VITE_SHOP_NAME` | Nombre inicial del local al compilar el frontend (título y header antes de cargar `/api/config`). |
 | `DEMO_MODE=1` | Demo pública: el portal muestra las mesas y las contraseñas, y el estado vuelve a fábrica (con las mesas habilitadas) tras un rato sin uso. |
 | `DEMO_IDLE_MINUTES` | Minutos sin actividad antes de reiniciar la demo (por defecto 30). |
-| `DB_PATH` | Ruta del archivo SQLite. En modo demo puede vivir en un disco efímero. |
+| `DB_PATH` | Ruta del archivo SQLite (los backups diarios se guardan junto a él en `backups/`). En modo demo puede vivir en un disco efímero. |
 | `CORS_ORIGIN` | Solo si el frontend se publica en otro dominio (junto con `VITE_BACKEND_URL` al compilarlo). |
 
 ## 📝 Licencia

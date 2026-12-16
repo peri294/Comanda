@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: qr-coffee-shop
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/config
+    disk:
+      name: cafeteria-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /data/cafeteria.db
+      - key: SHOP_NAME
+        value: Mi Cafetería
+      - key: KITCHEN_PASSWORD
+        sync: false
+      - key: COUNTER_PASSWORD
+        sync: false

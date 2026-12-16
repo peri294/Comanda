@@ -38,7 +38,7 @@ interface Table {
   id: string; // Número de mesa (e.g., "1", "2")
   status: 'libre' | 'pedido_pendiente' | 'comiendo' | 'esperando_cuenta' | 'pagando_tarjeta' | 'cuenta_cerrada';
   currentOrderId: string | null;
-  paymentMethod: 'efectivo' | 'tarjeta' | null;
+  paymentMethod: 'efectivo' | 'tarjeta' | 'transferencia' | null;
   total: number;
   qrToken: string; // Secreto del QR de la mesa (Decisión 6). Solo lo reciben el mostrador y la propia mesa.
   enabled: boolean; // Habilitada para pedir (Decisión 7). Una mesa bloqueada siempre está vacía.
@@ -48,21 +48,32 @@ interface Table {
 
 ### Pedidos (Orders)
 ```typescript
+interface OrderModifier {
+  name: string;
+  price: number; // Recargo validado server-side contra el menú vigente
+}
+
 interface OrderItem {
   productId: string;
   name: string;
-  price: number;
+  price: number; // Precio unitario final (base + recargos de modificadores)
   quantity: number;
+  modifiers?: OrderModifier[];
 }
 
 interface Order {
   id: string;
-  tableId: string;
+  tableId: string; // Número de mesa o 'takeaway' para pedidos para llevar creados desde Mostrador
   items: OrderItem[];
   status: 'pendiente' | 'en_preparacion' | 'listo' | 'entregado' | 'cancelado';
-  archived: boolean; // true cuando la mesa se cobró (close-table) o el mostrador canceló el pedido
+  archived: boolean; // true cuando se cobró (close-table / close-takeaway-order) o el mostrador canceló el pedido
   createdAt: string; // ISO String
-  notes?: string;
+  closedAt?: string | null; // ISO String sellado al cobrar el pedido
+  notes?: string; // Sanitizado en server (máx. 300 chars)
+  paymentMethod: 'efectivo' | 'tarjeta' | 'transferencia' | null; // Método real de cobro
+  discount: number; // Descuento aplicado al cobrar (default 0)
+  discountReason: string; // Motivo opcional del descuento (máx. 120 chars)
+  source: 'qr' | 'counter'; // Origen del pedido: QR del cliente o carga manual en Mostrador
 }
 ```
 `status` es el flujo de cocina; `archived` es independiente y decide si el pedido cuenta para el
@@ -72,14 +83,50 @@ total/ticket del mostrador. Un pedido puede estar `entregado` (cocina ya lo sirv
 ### Menú (Menu)
 Administrable desde el Mostrador y persistido en SQLite (tabla `menu`); los 13 productos originales son solo la semilla del primer arranque.
 ```typescript
+interface MenuModifier {
+  name: string; // Hasta 60 chars, únicos por producto (máx. 15)
+  price: number; // Recargo >= 0
+}
+
 interface MenuItem {
   id: string; // 'm1'..'m13' de semilla; 'm-{timestamp}-{rand}' para altas del mostrador
   name: string;
   description: string;
   price: number;
-  category: 'bebidas_calientes' | 'bebidas_frias' | 'pasteleria' | 'salado'; // fijas en v1 (los filtros del cliente están atados a ellas)
+  category: string; // Categoría dinámica validada contra la tabla `categories`
   image: string; // Nombre identificador para iconos ('coffee' por defecto en altas)
+  imageUrl: string; // URL de foto real (http://, https:// o ruta '/', máx. 500 chars); vacío usa fallback visual
+  modifiers: MenuModifier[]; // Adicionales/modificadores opcionales con recargo
   available: boolean; // false = "Agotado": visible pero no pedible (rechazado también server-side)
+}
+```
+
+### Categorías (`categories`)
+Tabla en SQLite administrable desde el Mostrador (`category-add` / `category-delete`). Se siembra con las 4 categorías iniciales (`bebidas_calientes`, `bebidas_frias`, `pasteleria`, `salado`).
+```typescript
+interface Category {
+  id: string; // Slug único generado desde el label (ej. "sin_tacc")
+  label: string; // Nombre visible (máx. 40 chars)
+  sortOrder: number; // Orden de visualización (columna `sort_order`)
+}
+```
+
+### Configuración del Local (`shop_config`)
+Tabla clave-valor en SQLite (`key TEXT PRIMARY KEY, value TEXT NOT NULL`) para parámetros configurables del comercio (actualmente `shopName`, editable desde Mostrador vía `update-shop-config` y consultado públicamente en `GET /api/config` con fallback a `process.env.SHOP_NAME` y `'CAFÉ PREMIUM'`).
+
+### Cierres de Caja (`register_closures`)
+Histórico de arqueos registrados al ejecutar `close-register`.
+```typescript
+interface RegisterClosure {
+  id: number;
+  closedAt: string; // Columna `closed_at` (ISO String)
+  total: number; // Total neto cobrado (descontando descuentos) desde el cierre anterior
+  ordersCount: number; // Columna `orders_count`
+  byMethod: { // Columna `by_method` (JSON en SQLite)
+    efectivo: number;
+    tarjeta: number;
+    transferencia: number;
+  };
 }
 ```
 
@@ -93,6 +140,9 @@ interface MenuItem {
 * **Decisión 5**: Un pedido enviado a cocina no se modifica desde la mesa: cada ronda del cliente es una comanda nueva (`new-order`), y la cuenta de la mesa suma todos sus pedidos activos. Se eliminó `update-order`, que mezclaba items en el pedido activo aunque cocina ya lo estuviera preparando o lo tuviera listo. Las correcciones por error humano siguen siendo del Mostrador (`edit-order`/`cancel-order`, solo con el pedido `pendiente`).
 * **Decisión 6**: Cada mesa tiene un token secreto en su QR (`?table=X&t=<token>`), y la conexión del cliente queda atada a la mesa en el `join`. Sin el token de la mesa no se entra a su sala (no se ven sus pedidos), y `new-order`, `request-bill` y `request-assistance` usan la mesa de la conexión, nunca el `tableId` que manda el navegador. Se eligió sobre la alternativa simple (atar al `join` sin token), que frenaba que una pestaña actuara sobre otra mesa pero dejaba entrar a cualquiera escribiendo `?table=7` en la URL. El token se conserva al cobrar la mesa (el QR impreso sirve para los próximos clientes) y cambia solo si el Mostrador lo regenera o la mesa se da de baja y se vuelve a agregar.
 * **Decisión 7**: Las mesas se habilitan y bloquean desde el Mostrador. "Iniciar Día" habilita todas y "Cerrar Día" bloquea todas a la vez; en el medio, cada mesa se maneja por separado. Una mesa bloqueada no acepta pedidos ni llamados al mozo, así que un link filtrado no sirve fuera del horario ni en una mesa que el Mostrador cerró. Regla clave: **una mesa bloqueada siempre está vacía**. Si estuviera bloqueada con una cuenta abierta, el próximo que escaneara el QR al habilitarla vería la cuenta del anterior, y el Mostrador no distinguiría una mesa cerrada de una con clientes. Por eso bloquear una mesa con clientes (o cerrar el día con mesas ocupadas) no la corta: la marca (`blockOnClose`) y se bloquea al cobrarla, o en el momento si el Mostrador cancela todos sus pedidos. Cerrar el día y cerrar la caja son independientes: el cierre del día ofrece cerrar la caja, pero no es obligatorio. Al cobrar una mesa, el server desconecta a todos sus celulares y el cliente ve "Gracias por tu visita"; sin eso, un celular olvidado con la página abierta seguiría viendo los pedidos del grupo siguiente. Se eligió sobre habilitar la mesa en cada visita, que protege más pero obliga al personal a abrir cada mesa al sentar a los clientes.
+* **Decisión 8 (Seguridad y resiliencia para producción)**: Se incorporaron `backend/security.js` y `backend/backup.js` sin dependencias externas. `security.js` provee rate limiting en memoria tanto HTTP (`httpRateLimitMiddleware` en `POST /api/auth/login`: 15 intentos/15 min en producción) como por socket (`clientEventLimiter` para `new-order`, `request-bill` y `request-assistance`: 20 eventos/min en producción), comparación de contraseñas en tiempo constante (`timingSafeEqualStr` vía SHA-256 + `crypto.timingSafeEqual`), sesiones en memoria con TTL de 12 h y limpieza periódica no bloqueante (`.unref()`) más revocación explícita vía `POST /api/auth/logout`, y `sanitizeNotes` (limpia caracteres de control y trunca a máx. 300 chars). `backup.js` ejecuta un backup diario automático consistente de SQLite mediante `VACUUM INTO` con escritura atómica vía archivo temporal (`backups/cafeteria-YYYY-MM-DD.db`, omitido en `DEMO_MODE`) y poda automática con retención de 7 días. Además, `server.js` implementa graceful shutdown ante `SIGINT`/`SIGTERM` cerrando Socket.io, el servidor HTTP y la base SQLite de forma ordenada.
+* **Decisión 9 (Operación real de cafetería)**: Se extendió el flujo comercial para cubrir escenarios reales de salón y mostrador: carga de pedidos manuales desde Mostrador (`counter-create-order`) para cualquier mesa (habilitándola automáticamente si estaba bloqueada) o para llevar (`tableId: 'takeaway'`, cobrable con `close-takeaway-order`); modificadores por producto con recargo opcional validados y recalculados server-side en `sanitizeItems()`; categorías dinámicas persistidas en `categories` (`category-add`/`category-delete`, impidiendo borrar la última categoría o una que aún tenga productos); fotos reales en el menú (`imageUrl` validado en `sanitizeMenuFields` con fallback a emoji); confirmación de cobro (`close-table` / `close-takeaway-order`) con método real (`efectivo` / `tarjeta` / `transferencia`) y descuento con motivo opcional; cancelación/edición forzada (`force: true`) en `edit-order` y `cancel-order` para corregir pedidos no archivados en cualquier estado (superando la restricción exclusiva de `pendiente` de la Decisión 5 cuando el cajero confirma la corrección); e historial de cierres con desglose por medio de pago y resumen de caja actual expuesto únicamente al rol `counter` vía `GET /api/closures`.
+* **Decisión 10 (Branding y aislamiento de la vista cliente)**: El nombre del local es configurable sin recompilar (`shop_config` vía `update-shop-config`, `SHOP_NAME` en backend y `VITE_SHOP_NAME` en frontend), servido en `GET /api/config` y aplicado en el header y `document.title`. En la vista cliente (`?view=client`), fuera de `DEMO_MODE`, se bloquea la navegación al portal (logo no clickeable y sin botón "Volver al Portal") para que el comensal no acceda a pantallas internas. `window.__socket` se expone únicamente en desarrollo (`import.meta.env.DEV`). En `frontend/src/utils/sound.js` se adoptó un `AudioContext` singleton reutilizable para no agotar el límite de instancias del navegador. Cocina (`KitchenView.jsx`) incorpora un timer en vivo de demora refrescado cada 30 s (resaltando en advertencia ≥ 10 min y peligro ≥ 20 min), y Mostrador usa el layout responsive `.counter-layout` que colapsa a una columna por debajo de 1024 px.
 
 ---
 
@@ -148,3 +198,9 @@ Para iniciar la aplicación en tu entorno local:
   - **Tests — suite estable en paralelo**: `assistance.spec.js` y `reconnect.spec.js` fallaban al correr en paralelo (`fullyParallel`) con `strict mode violation`. El selector `div:has-text("Mesa X")` no encontraba solo la fila del llamado, sino también todos los `div` que la contienen, y con dos llamados a la vez (mesas 3 y 5) aparecían dos botones "Atendida". Además `has-text` busca por subcadena ("Mesa 1" coincidiría con "Mesa 10"). Cada fila de "Mesas que piden ayuda" en `CounterView.jsx` tiene ahora la clase `assistance-row`, y los tests buscan la fila con `getByText('Mesa X', { exact: true })`. Suite completa (13 tests) en verde en paralelo, en tres corridas seguidas.
   - **Fix de seguridad — cada conexión atada a su mesa con el token del QR**: `new-order`, `request-bill` y `request-assistance` usaban el `tableId` del payload, así que desde las devtools la mesa 3 podía pedir, pedir la cuenta o llamar al mozo a nombre de la 7; además cualquiera podía unirse a `table-7` y ver sus pedidos. Ahora cada mesa tiene un token aleatorio (`tables.qr_token`, 12 bytes en base64url, con migración `ALTER TABLE` y generación al arrancar para las bases viejas) y el QR apunta a `?view=client&table=X&t=<token>`. El `join` a `table-X` exige ese token: si no coincide responde `table-state: null` y no entra a la sala. La conexión guarda su mesa en `socket.data.table` y `getSocketTable()` la revalida contra el token vigente en cada evento, así una conexión abierta pierde el acceso si la mesa se da de baja o su QR se regenera. Una conexión atiende una sola mesa (el simulador del portal cambia de mesa en la misma pestaña). Cobrar la mesa conserva el token. El Mostrador tiene en cada mesa un botón para abrir el link del QR y otro para regenerarlo (evento `regenerate-table-qr`, solo rol `counter`, permitido con la mesa ocupada porque el caso urgente es un link filtrado), que corta en vivo a quien estaba con el token viejo. Agregar una mesa con un número dado de baja genera un token nuevo, así que necesita QR nuevo. `/api/initial-state` solo manda los tokens al mostrador (cocina no los recibe). El portal pide los links a `/api/demo/table-links`, que como `/api/test/reset` no existe en producción; los tests también lo usan (`tests/helpers.js`). Nuevo `tests/table-binding.spec.js` (mesas 30–32, creadas por el test: con 2x, 5x o 6x chocarían con locators por substring). Suite completa (15 tests) en verde en paralelo, en tres corridas seguidas; migración verificada contra una copia de la base existente. Limitación conocida: el token es por mesa y no por visita, así que alguien que se lleva el link puede seguir pidiendo a esa mesa hasta que el Mostrador regenere el QR.
   - **Habilitación de mesas e inicio/cierre del día (Decisión 7)**: columnas nuevas `tables.enabled` y `tables.block_on_close` (con migración: las mesas de una base vieja arrancan bloqueadas), y toda mesa nueva nace bloqueada. Eventos nuevos solo para el rol `counter`: `start-day`, `end-day` y `set-table-enabled`. `applyEnabled()` aplica la regla de que una mesa bloqueada siempre está vacía: bloquear una mesa vacía es inmediato, y una ocupada queda marcada con `blockOnClose`. `close-table` aplica el bloqueo pendiente al resetear la mesa, y `recomputeTableTotal` lo aplica si el Mostrador cancela todos los pedidos (si no, la mesa quedaba libre sin botón de cobrar y el bloqueo no se aplicaba nunca). `new-order` y `request-assistance` rechazan mesas bloqueadas. Al cobrar, `close-table` desconecta de la sala a los celulares de la mesa y `getSocketTable()` exige además que la conexión siga en la sala, así un socket desconectado tampoco puede pedir. El cliente muestra "Mesa no habilitada" (sin cuenta ni menú) o "¡Gracias por tu visita!", y con la visita terminada `ClientView` deja de reconectarse sola a la mesa. De paso, `edit-order` y `cancel-order` ahora mandan el `table-state` actualizado a la mesa (antes el cliente se quedaba con el total y el estado viejos). Mostrador: botones "Iniciar Día" y "Cerrar Día" (este último ofrece cerrar la caja), y en cada mesa un candado para bloquearla o habilitarla, con el aviso "Se bloquea al cobrar" para las marcadas. Tests: `globalSetup` inicia el día después del reset; `tables.spec` habilita la mesa 13 desde su tarjeta y verifica "Gracias por tu visita"; `table-binding.spec` suma la mesa 33 (bloqueo pendiente aplicado al cancelar todo, mesa bloqueada sin pedidos ni mozo) y el corte de los celulares al cobrar; el nuevo `day-cycle.spec` (mesas 34 y 35) corre en un proyecto de Playwright aparte que depende del resto, porque cerrar el día bloquea todas las mesas. Suite completa (17 tests) en verde, cuatro corridas seguidas; migración verificada contra una copia de la base existente. Limitación conocida: alguien que guardó el link de una mesa puede volver a entrar mientras la mesa está habilitada; cerrarlo del todo requiere un QR distinto por visita.
+* **2026-12-16**:
+  - **Hardening de producción y backups automáticos (Decisión 8)**: se agregaron `backend/security.js` (rate limiting HTTP en `/api/auth/login` y por socket en eventos de cliente, `timingSafeEqualStr`, store de sesiones con TTL de 12 h + `POST /api/auth/logout`, `sanitizeNotes` máx. 300 chars) y `backend/backup.js` (backup diario consistente vía `VACUUM INTO` con escritura atómica y retención de 7 días), junto con graceful shutdown ante `SIGINT`/`SIGTERM`.
+  - **Capacidades comerciales de cafetería (Decisión 9)**: migraciones automáticas en `backend/db.js` para nuevas columnas (`orders.payment_method`, `orders.discount`, `orders.discount_reason`, `orders.source`, `menu.image_url`, `menu.modifiers`, `register_closures.by_method`) y tablas `categories` y `shop_config`. En Mostrador (`CounterView.jsx`) y backend: pedidos manuales para mesa y para llevar (`counter-create-order` / `close-takeaway-order`), modificadores con recargo validados server-side, categorías dinámicas (`category-add` / `category-delete`), fotos de productos (`imageUrl`), modal de confirmación de cobro con método real (`efectivo` / `tarjeta` / `transferencia`) y descuento, cancelación/edición forzada (`force: true`) en cualquier estado no archivado, e historial de cierres con desglose por método de pago (`GET /api/closures`).
+  - **Branding, UX y aislamiento cliente (Decisión 10)**: nombre del local configurable (`GET /api/config`, `SHOP_NAME` / `VITE_SHOP_NAME`), bloqueo de acceso al portal desde vista cliente fuera de `DEMO_MODE`, `window.__socket` acotado a `import.meta.env.DEV`, `AudioContext` singleton en `sound.js`, timer en vivo de demora en `KitchenView.jsx` y layout responsive `.counter-layout`.
+  - **Kit de despliegue piloto**: se añadieron en la raíz `DEPLOY_PILOTO.md`, `.env.example`, `Dockerfile`, `.dockerignore` y `render.yaml` para despliegue en producción con volumen persistente.
+  - **Verificación**: `npm run build` exitoso, ESLint en 0 errores y suite E2E Playwright `19/19 passed` incluyendo el nuevo `tests/commercial-features.spec.js`.

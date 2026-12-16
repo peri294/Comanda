@@ -34,9 +34,15 @@ export function useStaffAuth(role) {
   // Se llama también cuando el server rechaza el token (ej. se reinició y perdió
   // las sesiones en memoria), para volver a mostrar el login.
   const logout = useCallback(() => {
+    if (token) {
+      fetch(`${BACKEND_URL}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
     localStorage.removeItem(storageKey(role));
     setToken(null);
-  }, [role]);
+  }, [role, token]);
 
   return { token, login, logout, error, loading };
 }

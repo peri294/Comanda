@@ -1,10 +1,23 @@
 import { useState, useEffect } from 'react';
-import { Monitor, CreditCard, DollarSign, Bell, X, Eye, LogOut, Pencil, Plus, Minus, Trash2, Hand, Check, Archive, BookOpen, QrCode, RefreshCw, Lock, LockOpen, Sun, Moon } from 'lucide-react';
+import { Monitor, CreditCard, DollarSign, Bell, X, Eye, LogOut, Pencil, Plus, Minus, Trash2, Hand, Check, Archive, BookOpen, QrCode, RefreshCw, Lock, LockOpen, Sun, Moon, ShoppingBag, History } from 'lucide-react';
 import { useSocketRoom } from '../hooks/useSocketRoom';
 import { BACKEND_URL } from '../config';
 import TableQrModal from './TableQrModal';
+import CloseTableModal from './CloseTableModal';
+import ManualOrderModal from './ManualOrderModal';
+import ClosuresHistoryModal from './ClosuresHistoryModal';
 import { createAudioContext, playTone } from '../utils/sound';
 import { MENU_CATEGORIES } from '../menuCategories';
+
+const DEFAULT_MENU_FORM = {
+  id: null,
+  name: '',
+  description: '',
+  price: '',
+  category: 'bebidas_calientes',
+  imageUrl: '',
+  modifiers: []
+};
 
 const headerButtonStyle = { padding: '10px 16px', fontSize: '0.8rem' };
 const smallButtonStyle = { padding: '4px 8px', fontSize: '0.75rem' };
@@ -46,8 +59,18 @@ export default function CounterView({ socket, token, onLogout }) {
   // Mesa cuyo QR se está mostrando. También solo el id: si se regenera el QR con el
   // modal abierto, se ve el nuevo.
   const [qrTableId, setQrTableId] = useState(null);
+  // Mesa actualmente en proceso de cobro (CloseTableModal)
+  const [closingTableId, setClosingTableId] = useState(null);
+  // Modal de pedido manual / para llevar
+  const [isManualOrderOpen, setIsManualOrderOpen] = useState(false);
+  // Modal de historial de cierres y resumen por método de pago
+  const [isClosuresOpen, setIsClosuresOpen] = useState(false);
+  const [closuresData, setClosuresData] = useState({ closures: [], currentSummary: null });
+  const [closuresLoading, setClosuresLoading] = useState(false);
+
   const [dailySales, setDailySales] = useState(0);
   const [menu, setMenu] = useState([]);
+  const [categories, setCategories] = useState(MENU_CATEGORIES);
 
   // Edición de un pedido puntual (corrección de error humano, antes de cobrar)
   const [editingOrderId, setEditingOrderId] = useState(null);
@@ -57,10 +80,16 @@ export default function CounterView({ socket, token, onLogout }) {
   // Mesas que llamaron al mozo y todavía no fueron atendidas
   const [assistanceRequests, setAssistanceRequests] = useState([]);
 
-  // Administración del menú (alta/edición/baja/stock de productos)
+  // Administración del menú (alta/edición/baja/stock de productos y categorías)
   const [isMenuAdminOpen, setIsMenuAdminOpen] = useState(false);
-  const emptyMenuForm = { id: null, name: '', description: '', price: '', category: 'bebidas_calientes' };
-  const [menuForm, setMenuForm] = useState(emptyMenuForm);
+  const [menuForm, setMenuForm] = useState(DEFAULT_MENU_FORM);
+  const [modifierDraft, setModifierDraft] = useState({ name: '', price: '' });
+  const [newCategoryLabel, setNewCategoryLabel] = useState('');
+
+  const createEmptyMenuForm = () => ({
+    ...DEFAULT_MENU_FORM,
+    category: categories[0]?.id || 'bebidas_calientes'
+  });
 
   // Estado inicial, re-pedido también tras cada reconexión del socket: los eventos
   // emitidos mientras la tablet estuvo sin conexión (microcorte de Wi-Fi, cambio de
@@ -105,6 +134,25 @@ export default function CounterView({ socket, token, onLogout }) {
     return () => socket.off('connect', fetchMenu);
   }, [socket]);
 
+  // Categorías dinámicas del menú desde /api/config (fallback a MENU_CATEGORIES)
+  useEffect(() => {
+    const fetchConfig = () => {
+      fetch(`${BACKEND_URL}/api/config`)
+        .then(res => (res.ok ? res.json() : null))
+        .then(data => {
+          if (Array.isArray(data?.categories) && data.categories.length > 0) {
+            setCategories(data.categories);
+          }
+        })
+        .catch(() => {});
+    };
+
+    fetchConfig();
+    if (!socket) return;
+    socket.on('connect', fetchConfig);
+    return () => socket.off('connect', fetchConfig);
+  }, [socket]);
+
   useSocketRoom(socket, 'counter', token);
 
   // Socket event handling
@@ -113,7 +161,10 @@ export default function CounterView({ socket, token, onLogout }) {
 
     // Agrega una alerta al panel (se guardan las últimas 10) y suena
     const notify = (type, title, message, sound) => {
-      const notif = { id: Date.now(), type, title, message, time: new Date().toLocaleTimeString() };
+      const id = typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random()}`;
+      const notif = { id, type, title, message, time: new Date().toLocaleTimeString() };
       setNotifications(prev => [notif, ...prev].slice(0, 10));
       playNotificationSound(sound);
     };
@@ -127,7 +178,10 @@ export default function CounterView({ socket, token, onLogout }) {
         return [...prev, newOrder];
       });
       
-      notify('new_order', 'Nuevo pedido recibido', `Mesa ${newOrder.tableId} envió un pedido.`, 'success');
+      const originLabel = newOrder.tableId === 'takeaway'
+        ? 'Se recibió un pedido Para Llevar.'
+        : `Mesa ${newOrder.tableId} envió un pedido.`;
+      notify('new_order', 'Nuevo pedido recibido', originLabel, 'success');
     });
 
     // Bill requested notification
@@ -148,8 +202,21 @@ export default function CounterView({ socket, token, onLogout }) {
     socket.on('daily-sales-updated', setDailySales);
 
     // Alguien cerró la caja (puede haber sido otra pestaña/tablet de mostrador)
-    socket.on('register-closed', ({ total, ordersCount }) => {
-      notify('register_closed', 'Caja cerrada', `Cierre por $${total} (${ordersCount} ${ordersCount === 1 ? 'pedido cobrado' : 'pedidos cobrados'}).`, 'success');
+    socket.on('register-closed', ({ total, ordersCount, byMethod }) => {
+      let breakdown = '';
+      if (byMethod) {
+        const parts = [];
+        if (byMethod.efectivo) parts.push(`Efectivo: $${byMethod.efectivo}`);
+        if (byMethod.tarjeta) parts.push(`Tarjeta: $${byMethod.tarjeta}`);
+        if (byMethod.transferencia) parts.push(`Transferencia: $${byMethod.transferencia}`);
+        if (parts.length > 0) breakdown = ` (${parts.join(' · ')})`;
+      }
+      notify(
+        'register_closed',
+        'Caja cerrada',
+        `Cierre por $${total} (${ordersCount} ${ordersCount === 1 ? 'pedido cobrado' : 'pedidos cobrados'}).${breakdown}`,
+        'success'
+      );
     });
 
     // Una mesa llamó al mozo
@@ -165,6 +232,13 @@ export default function CounterView({ socket, token, onLogout }) {
     // se refresca la copia local usada por el panel de menú y la edición de pedidos.
     socket.on('menu-updated', setMenu);
 
+    // Las categorías del menú cambiaron
+    socket.on('categories-updated', (updated) => {
+      if (Array.isArray(updated) && updated.length > 0) {
+        setCategories(updated);
+      }
+    });
+
     return () => {
       socket.off('tables-updated');
       socket.off('order-received-counter');
@@ -175,6 +249,7 @@ export default function CounterView({ socket, token, onLogout }) {
       socket.off('register-closed');
       socket.off('assistance-requested');
       socket.off('menu-updated');
+      socket.off('categories-updated');
     };
   }, [socket]);
 
@@ -183,15 +258,54 @@ export default function CounterView({ socket, token, onLogout }) {
     setAssistanceRequests(prev => prev.filter(a => a.tableId !== tableId));
   };
 
-  // Close table and process payment (la caja del día la actualiza el server
-  // vía daily-sales-updated, acá no se suma nada localmente)
-  const handleCloseTable = (tableId) => {
-    socket.emit('close-table', { tableId });
+  // Abre el modal de confirmación de cobro (CloseTableModal)
+  const openCloseTableModal = (tableId) => {
+    setClosingTableId(tableId);
+  };
+
+  // Close table and process payment tras confirmar en CloseTableModal
+  // (la caja del día la actualiza el server vía daily-sales-updated)
+  const handleConfirmCloseTable = ({ tableId, paymentMethod, discount, discountReason }) => {
+    socket.emit('close-table', { tableId, paymentMethod, discount, discountReason });
+    setClosingTableId(null);
 
     // Clear details modal if open
     if (selectedTableId === tableId) {
       closeModal();
     }
+  };
+
+  // Pedido manual / para llevar desde mostrador
+  const handleSubmitManualOrder = ({ tableId, items, notes }) => {
+    socket.emit('counter-create-order', { tableId, items, notes });
+  };
+
+  const handleCloseTakeawayOrder = (order) => {
+    const orderTotal = order.items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+    if (!window.confirm(`¿Cobrar el pedido Para Llevar (#${order.id.slice(-6)}) por $${orderTotal} en Efectivo?`)) return;
+    socket.emit('close-takeaway-order', { orderId: order.id, paymentMethod: 'efectivo' });
+  };
+
+  // Abrir historial de cierres y resumen por método de pago
+  const openClosuresModal = () => {
+    setIsClosuresOpen(true);
+    setClosuresLoading(true);
+    fetch(`${BACKEND_URL}/api/closures`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error('No se pudo cargar el historial'))))
+      .then(data => {
+        if (Array.isArray(data)) {
+          setClosuresData({ closures: data, currentSummary: null });
+        } else {
+          setClosuresData({
+            closures: Array.isArray(data?.closures) ? data.closures : [],
+            currentSummary: data?.currentSummary || null
+          });
+        }
+      })
+      .catch(err => console.error('Error fetching closures:', err))
+      .finally(() => setClosuresLoading(false));
   };
 
   // View order details
@@ -204,9 +318,15 @@ export default function CounterView({ socket, token, onLogout }) {
     cancelEditingOrder();
   };
 
-  // --- Edición de un pedido puntual (solo mientras está 'pendiente') ---
+  // --- Edición de un pedido puntual (cualquier estado; con confirmación y force: true si ya avanzó) ---
 
   const startEditingOrder = (order) => {
+    if (order.status !== 'pendiente') {
+      const statusLabel = order.status.replace(/_/g, ' ');
+      if (!window.confirm(`Este pedido ya está "${statusLabel}". ¿Editarlo de todos modos? Se notificará a cocina.`)) {
+        return;
+      }
+    }
     setEditingOrderId(order.id);
     setEditItems(order.items.map(item => ({ ...item })));
     setItemToAdd('');
@@ -244,13 +364,26 @@ export default function CounterView({ socket, token, onLogout }) {
   };
 
   const saveEditedOrder = () => {
-    socket.emit('edit-order', { orderId: editingOrderId, items: editItems });
+    const targetOrder = activeOrders.find(o => o.id === editingOrderId);
+    const isForce = Boolean(targetOrder && targetOrder.status !== 'pendiente');
+    socket.emit('edit-order', {
+      orderId: editingOrderId,
+      items: editItems,
+      ...(isForce ? { force: true } : {})
+    });
     cancelEditingOrder();
   };
 
   const handleCancelOrder = (order) => {
-    if (!window.confirm(`¿Cancelar el pedido completo de la Mesa ${order.tableId}?`)) return;
-    socket.emit('cancel-order', { orderId: order.id });
+    const isForce = order.status !== 'pendiente';
+    const confirmMsg = isForce
+      ? `Este pedido de la Mesa ${order.tableId} ya está "${order.status.replace(/_/g, ' ')}". ¿Cancelar el pedido completo de todos modos?`
+      : `¿Cancelar el pedido completo de la Mesa ${order.tableId}?`;
+    if (!window.confirm(confirmMsg)) return;
+    socket.emit('cancel-order', {
+      orderId: order.id,
+      ...(isForce ? { force: true } : {})
+    });
     if (editingOrderId === order.id) cancelEditingOrder();
   };
 
@@ -289,7 +422,9 @@ export default function CounterView({ socket, token, onLogout }) {
 
   const closeMenuAdmin = () => {
     setIsMenuAdminOpen(false);
-    setMenuForm(emptyMenuForm);
+    setMenuForm(createEmptyMenuForm());
+    setModifierDraft({ name: '', price: '' });
+    setNewCategoryLabel('');
   };
 
   const startEditingMenuItem = (item) => {
@@ -298,8 +433,51 @@ export default function CounterView({ socket, token, onLogout }) {
       name: item.name,
       description: item.description || '',
       price: String(item.price),
-      category: item.category
+      category: item.category,
+      imageUrl: item.imageUrl || '',
+      modifiers: Array.isArray(item.modifiers)
+        ? item.modifiers.map(m => ({ name: m.name, price: Number(m.price) || 0 }))
+        : []
     });
+    setModifierDraft({ name: '', price: '' });
+  };
+
+  const handleAddModifier = () => {
+    const name = modifierDraft.name.trim();
+    const price = modifierDraft.price === '' ? 0 : Number(modifierDraft.price);
+    if (!name || !Number.isFinite(price) || price < 0) return;
+    setMenuForm(f => ({
+      ...f,
+      modifiers: [...(f.modifiers || []), { name, price }]
+    }));
+    setModifierDraft({ name: '', price: '' });
+  };
+
+  const handleRemoveModifier = (idx) => {
+    setMenuForm(f => ({
+      ...f,
+      modifiers: (f.modifiers || []).filter((_, i) => i !== idx)
+    }));
+  };
+
+  const handleAddCategory = () => {
+    const label = newCategoryLabel.trim();
+    if (!label) return;
+    const id = label
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+    if (!id) return;
+    socket.emit('category-add', { id, label });
+    setNewCategoryLabel('');
+  };
+
+  const handleDeleteCategory = (cat) => {
+    if (menu.some(m => m.category === cat.id)) return;
+    if (!window.confirm(`¿Eliminar la categoría "${cat.label}"?`)) return;
+    socket.emit('category-delete', { id: cat.id });
   };
 
   const submitMenuForm = (e) => {
@@ -308,7 +486,18 @@ export default function CounterView({ socket, token, onLogout }) {
     const price = Number(menuForm.price);
     if (!name || !Number.isFinite(price) || price <= 0) return;
 
-    const payload = { name, description: menuForm.description.trim(), price, category: menuForm.category };
+    const cleanModifiers = (menuForm.modifiers || [])
+      .map(m => ({ name: (m.name || '').trim(), price: Number(m.price) || 0 }))
+      .filter(m => m.name);
+
+    const payload = {
+      name,
+      description: menuForm.description.trim(),
+      price,
+      category: menuForm.category,
+      imageUrl: menuForm.imageUrl.trim(),
+      modifiers: cleanModifiers
+    };
     if (menuForm.id) {
       // Edición: disponibilidad e icono actuales se conservan (el switch de stock es aparte)
       const current = menu.find(m => m.id === menuForm.id);
@@ -316,7 +505,8 @@ export default function CounterView({ socket, token, onLogout }) {
     } else {
       socket.emit('menu-add', payload);
     }
-    setMenuForm(emptyMenuForm);
+    setMenuForm(createEmptyMenuForm());
+    setModifierDraft({ name: '', price: '' });
   };
 
   // Switch rápido de stock: apagar un producto que se agotó en el salón sin borrarlo
@@ -328,6 +518,8 @@ export default function CounterView({ socket, token, onLogout }) {
       price: item.price,
       category: item.category,
       image: item.image,
+      imageUrl: item.imageUrl || '',
+      modifiers: Array.isArray(item.modifiers) ? item.modifiers : [],
       available: !item.available
     });
   };
@@ -335,7 +527,7 @@ export default function CounterView({ socket, token, onLogout }) {
   const handleDeleteMenuItem = (item) => {
     if (!window.confirm(`¿Eliminar "${item.name}" del menú? Los pedidos ya realizados no se modifican.`)) return;
     socket.emit('menu-delete', { id: item.id });
-    if (menuForm.id === item.id) setMenuForm(emptyMenuForm);
+    if (menuForm.id === item.id) setMenuForm(createEmptyMenuForm());
   };
 
   // Cierre de caja: el server sella el total real desde el cierre anterior; el monto
@@ -348,9 +540,16 @@ export default function CounterView({ socket, token, onLogout }) {
   // Mesa y pedidos seleccionados, derivados en vivo (no una copia congelada al abrir el modal)
   const selectedTable = selectedTableId ? tables.find(t => t.id === selectedTableId) : null;
   const qrTable = qrTableId ? tables.find(t => t.id === qrTableId) : null;
+  const closingTable = closingTableId ? tables.find(t => t.id === closingTableId) : null;
+  const closingTableOrders = closingTableId
+    ? activeOrders.filter(o => o.tableId === closingTableId)
+    : [];
   const selectedTableOrders = selectedTableId
     ? activeOrders.filter(o => o.tableId === selectedTableId).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
     : [];
+  const takeawayOrders = activeOrders
+    .filter(o => o.tableId === 'takeaway')
+    .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
 
   // Stats calculation
   const tablesOccupied = tables.filter(t => t.status !== 'libre').length;
@@ -379,6 +578,22 @@ export default function CounterView({ socket, token, onLogout }) {
               <div style={{ fontSize: '1.5rem', fontWeight: 800, color }}>{value}</div>
             </div>
           ))}
+          <button
+            className="btn-secondary"
+            style={headerButtonStyle}
+            onClick={() => setIsManualOrderOpen(true)}
+            title="Cargar un pedido manual para una mesa o para llevar"
+          >
+            <ShoppingBag size={16} /> Nuevo Pedido
+          </button>
+          <button
+            className="btn-secondary"
+            style={headerButtonStyle}
+            onClick={openClosuresModal}
+            title="Ver resumen de caja actual e historial de cierres"
+          >
+            <History size={16} /> Historial / Reportes
+          </button>
           <button
             className="btn-secondary"
             style={headerButtonStyle}
@@ -430,10 +645,69 @@ export default function CounterView({ socket, token, onLogout }) {
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 320px', gap: '24px' }}>
+      <div className="counter-layout">
         
-        {/* Main: Tables Grid */}
+        {/* Main: Takeaway Orders + Tables Grid */}
         <div>
+          {takeawayOrders.length > 0 && (
+            <div className="glass-panel" style={{ padding: '16px', marginBottom: '20px' }}>
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px', color: 'var(--accent-gold)' }}>
+                <ShoppingBag size={18} /> Pedidos Para Llevar ({takeawayOrders.length})
+              </h3>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '12px' }}>
+                {takeawayOrders.map(order => {
+                  const orderTotal = order.items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+                  return (
+                    <div
+                      key={order.id}
+                      style={{
+                        padding: '12px',
+                        borderRadius: '10px',
+                        background: 'rgba(255, 255, 255, 0.03)',
+                        border: '1px solid var(--border-color)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        gap: '8px'
+                      }}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                          <span style={{ fontWeight: 700, fontSize: '0.9rem' }}>#{order.id.slice(-6)}</span>
+                          <span style={{ fontSize: '0.75rem', textTransform: 'capitalize', color: 'var(--accent-gold)', fontWeight: 600 }}>
+                            {order.status.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <ul style={{ listStyle: 'none', fontSize: '0.82rem', color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          {order.items.map((item, idx) => (
+                            <li key={idx}>
+                              <strong style={{ color: 'var(--text-primary)' }}>{item.quantity}x</strong> {item.name}
+                            </li>
+                          ))}
+                        </ul>
+                        {order.notes && (
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '6px' }}>
+                            Nota: {order.notes}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '8px', borderTop: '1px solid var(--border-color)' }}>
+                        <span style={{ fontWeight: 800, color: 'var(--accent-gold)', fontSize: '1.05rem' }}>${orderTotal}</span>
+                        <button
+                          className="btn-primary"
+                          style={{ padding: '6px 12px', fontSize: '0.8rem' }}
+                          onClick={() => handleCloseTakeawayOrder(order)}
+                        >
+                          <DollarSign size={14} /> Cobrar
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div className="counter-grid">
             {tables.map(table => {
               const order = activeOrders.find(o => o.id === table.currentOrderId);
@@ -539,7 +813,7 @@ export default function CounterView({ socket, token, onLogout }) {
                               fontSize: '0.85rem',
                               padding: '8px 12px'
                             }} 
-                            onClick={() => handleCloseTable(table.id)}
+                            onClick={() => openCloseTableModal(table.id)}
                           >
                             {table.status === 'esperando_cuenta' ? (
                               <><DollarSign size={14} /> Cobrar Efectivo</>
@@ -679,17 +953,80 @@ export default function CounterView({ socket, token, onLogout }) {
                   onChange={(e) => setMenuForm(f => ({ ...f, category: e.target.value }))}
                   style={{ ...inputStyle, flex: 1 }}
                 >
-                  {MENU_CATEGORIES.map(cat => (
+                  {categories.map(cat => (
                     <option key={cat.id} value={cat.id}>{cat.label}</option>
                   ))}
                 </select>
               </div>
+              <input
+                placeholder="URL de foto (opcional)"
+                value={menuForm.imageUrl}
+                onChange={(e) => setMenuForm(f => ({ ...f, imageUrl: e.target.value }))}
+                style={inputStyle}
+              />
+
+              {/* Modificadores / adicionales opcionales */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  Modificadores / Adicionales (opcional)
+                </div>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <input
+                    placeholder="Ej: Leche de almendras"
+                    value={modifierDraft.name}
+                    onChange={(e) => setModifierDraft(d => ({ ...d, name: e.target.value }))}
+                    style={{ ...inputStyle, flex: 2, padding: '8px 10px', fontSize: '0.85rem' }}
+                  />
+                  <input
+                    placeholder="Recargo ($)"
+                    type="number"
+                    min="0"
+                    value={modifierDraft.price}
+                    onChange={(e) => setModifierDraft(d => ({ ...d, price: e.target.value }))}
+                    style={{ ...inputStyle, flex: 1, padding: '8px 10px', fontSize: '0.85rem' }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '6px 12px', fontSize: '0.8rem', whiteSpace: 'nowrap' }}
+                    onClick={handleAddModifier}
+                  >
+                    <Plus size={14} /> Agregar
+                  </button>
+                </div>
+                {menuForm.modifiers && menuForm.modifiers.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {menuForm.modifiers.map((mod, idx) => (
+                      <span
+                        key={`${mod.name}-${idx}`}
+                        style={{
+                          display: 'inline-flex', alignItems: 'center', gap: '6px',
+                          padding: '4px 8px', borderRadius: '999px', fontSize: '0.78rem',
+                          background: 'rgba(212, 163, 115, 0.14)', border: '1px solid rgba(212, 163, 115, 0.35)',
+                          color: 'var(--text-primary)'
+                        }}
+                      >
+                        {mod.name}{Number(mod.price) > 0 ? ` (+$${mod.price})` : ''}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveModifier(idx)}
+                          aria-label={`Quitar modificador ${mod.name}`}
+                          style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', display: 'inline-flex', padding: 0 }}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div style={{ display: 'flex', gap: '10px' }}>
                 <button type="submit" className="btn-primary" style={{ flex: 1, padding: '10px', fontSize: '0.9rem' }}>
                   {menuForm.id ? 'Guardar Cambios' : 'Agregar Producto'}
                 </button>
                 {menuForm.id && (
-                  <button type="button" className="btn-secondary" style={{ flex: 1, padding: '10px', fontSize: '0.9rem' }} onClick={() => setMenuForm(emptyMenuForm)}>
+                  <button type="button" className="btn-secondary" style={{ flex: 1, padding: '10px', fontSize: '0.9rem' }} onClick={() => { setMenuForm(createEmptyMenuForm()); setModifierDraft({ name: '', price: '' }); }}>
                     Cancelar Edición
                   </button>
                 )}
@@ -697,7 +1034,7 @@ export default function CounterView({ socket, token, onLogout }) {
             </form>
 
             {/* Lista de productos */}
-            <div style={{ maxHeight: '45vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ maxHeight: '38vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {menu.map(item => (
                 <div
                   key={item.id}
@@ -716,7 +1053,7 @@ export default function CounterView({ socket, token, onLogout }) {
                       )}
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
-                      ${item.price} · {item.category.replace('_', ' ')}
+                      ${item.price} · {categories.find(c => c.id === item.category)?.label || item.category.replace(/_/g, ' ')}
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
@@ -748,11 +1085,91 @@ export default function CounterView({ socket, token, onLogout }) {
                 </div>
               ))}
             </div>
+
+            {/* Gestión de categorías dinámicas */}
+            <div style={{ marginTop: '14px', paddingTop: '14px', borderTop: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ fontWeight: 700, fontSize: '0.88rem', color: 'var(--accent-gold)' }}>
+                Categorías del menú
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {categories.map(cat => {
+                  const hasProducts = menu.some(m => m.category === cat.id);
+                  return (
+                    <span
+                      key={cat.id}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '6px',
+                        padding: '5px 10px', borderRadius: '999px', fontSize: '0.8rem',
+                        background: 'rgba(255, 255, 255, 0.04)', border: '1px solid var(--border-color)',
+                        color: 'var(--text-primary)'
+                      }}
+                    >
+                      {cat.label}
+                      {!hasProducts && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCategory(cat)}
+                          title={`Eliminar categoría ${cat.label}`}
+                          aria-label={`Eliminar categoría ${cat.label}`}
+                          style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer', display: 'inline-flex', padding: 0 }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <input
+                  placeholder="Nueva categoría (ej: Desayunos)"
+                  value={newCategoryLabel}
+                  onChange={(e) => setNewCategoryLabel(e.target.value)}
+                  style={{ ...inputStyle, flex: 1, padding: '8px 10px', fontSize: '0.85rem' }}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: '8px 12px', fontSize: '0.82rem', whiteSpace: 'nowrap' }}
+                  onClick={handleAddCategory}
+                  disabled={!newCategoryLabel.trim()}
+                >
+                  <Plus size={14} /> Agregar Categoría
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
 
       {qrTable && <TableQrModal table={qrTable} onClose={() => setQrTableId(null)} />}
+
+      {closingTable && (
+        <CloseTableModal
+          table={closingTable}
+          orders={closingTableOrders}
+          onConfirm={handleConfirmCloseTable}
+          onClose={() => setClosingTableId(null)}
+        />
+      )}
+
+      {isManualOrderOpen && (
+        <ManualOrderModal
+          tables={tables}
+          menu={menu}
+          onSubmit={handleSubmitManualOrder}
+          onClose={() => setIsManualOrderOpen(false)}
+        />
+      )}
+
+      {isClosuresOpen && (
+        <ClosuresHistoryModal
+          closures={closuresData.closures}
+          currentSummary={closuresData.currentSummary}
+          loading={closuresLoading}
+          onClose={() => setIsClosuresOpen(false)}
+        />
+      )}
 
       {/* Table Detail Modal */}
       {selectedTable && (
@@ -774,11 +1191,14 @@ export default function CounterView({ socket, token, onLogout }) {
                 <div style={{ marginTop: '20px' }}>
                   {selectedTableOrders.map((order, orderIdx) => (
                     <div key={order.id} style={{ marginBottom: '18px' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-color)', paddingBottom: '8px', marginBottom: '10px' }}>
-                        <h4 style={{ fontSize: '1rem', fontWeight: 700 }}>
-                          Pedido {orderIdx + 1} (Orden: {order.id.slice(-6)})
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-color)', paddingBottom: '8px', marginBottom: '10px', gap: '8px', flexWrap: 'wrap' }}>
+                        <h4 style={{ fontSize: '1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span>Pedido {orderIdx + 1} (Orden: {order.id.slice(-6)})</span>
+                          <span style={{ fontSize: '0.72rem', textTransform: 'capitalize', color: 'var(--accent-gold)', fontWeight: 600 }}>
+                            {order.status.replace(/_/g, ' ')}
+                          </span>
                         </h4>
-                        {order.status === 'pendiente' && editingOrderId !== order.id && (
+                        {editingOrderId !== order.id && (
                           <div style={{ display: 'flex', gap: '6px' }}>
                             <button
                               className="btn-secondary"
@@ -891,7 +1311,7 @@ export default function CounterView({ socket, token, onLogout }) {
                 <button 
                   className="btn-primary" 
                   style={{ flex: 1, background: 'linear-gradient(135deg, var(--success), #4a9e62)' }}
-                  onClick={() => handleCloseTable(selectedTable.id)}
+                  onClick={() => openCloseTableModal(selectedTable.id)}
                 >
                   Confirmar Cobro y Cerrar Mesa
                 </button>

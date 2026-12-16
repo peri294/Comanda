@@ -30,6 +30,13 @@ export default function KitchenView({ socket, token, onLogout }) {
   const [orders, setOrders] = useState([]);
   // Pedidos que el mostrador acaba de corregir, para resaltarlos un rato en la tarjeta
   const [flashIds, setFlashIds] = useState(new Set());
+  const [now, setNow] = useState(() => Date.now());
+
+  // Refresca el reloj cada 30s para que el tiempo transcurrido en cada tarjeta se actualice en vivo
+  useEffect(() => {
+    const intervalId = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(intervalId);
+  }, []);
 
   // Pedidos activos iniciales, re-pedidos también tras cada reconexión del socket:
   // los pedidos que entraron mientras la pantalla estuvo sin conexión no llegan solos
@@ -102,10 +109,14 @@ export default function KitchenView({ socket, token, onLogout }) {
     socket.emit('update-order-status', { orderId, status: newStatus });
   };
 
-  // Time elapsed helper
+  // Time elapsed helpers
+  const getElapsedMinutes = (dateStr) => {
+    const elapsedMs = now - new Date(dateStr).getTime();
+    return Math.max(0, Math.floor(elapsedMs / 60000));
+  };
+
   const getMinutesAgo = (dateStr) => {
-    const elapsedMs = Date.now() - new Date(dateStr).getTime();
-    const mins = Math.floor(elapsedMs / 60000);
+    const mins = getElapsedMinutes(dateStr);
     if (mins < 1) return 'Hace instantes';
     return `Hace ${mins} min`;
   };
@@ -151,7 +162,16 @@ export default function KitchenView({ socket, token, onLogout }) {
         </div>
       ) : (
         <div className="kitchen-board">
-          {orders.map(order => (
+          {orders.map(order => {
+            const elapsedMins = getElapsedMinutes(order.createdAt);
+            const timeStyle =
+              elapsedMins >= 20
+                ? { color: 'var(--danger)', fontWeight: 700 }
+                : elapsedMins >= 10
+                  ? { color: 'var(--warning)' }
+                  : undefined;
+
+            return (
             <div key={order.id} className={`glass-panel kitchen-card ${flashIds.has(order.id) ? 'kitchen-card-flash' : ''}`} style={{
               borderTop: `4px solid ${
                 order.status === 'pendiente' ? 'var(--warning)' :
@@ -172,7 +192,7 @@ export default function KitchenView({ socket, token, onLogout }) {
                     {order.status === 'en_preparacion' && 'Preparando'}
                     {order.status === 'listo' && 'Listo'}
                   </span>
-                  <span className="kitchen-card-time">{getMinutesAgo(order.createdAt)}</span>
+                  <span className="kitchen-card-time" style={timeStyle}>{getMinutesAgo(order.createdAt)}</span>
                 </div>
               </div>
 
@@ -211,7 +231,8 @@ export default function KitchenView({ socket, token, onLogout }) {
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

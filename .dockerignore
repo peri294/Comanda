@@ -1,0 +1,25 @@
+# Dependencias locales
+node_modules
+backend/node_modules
+frontend/node_modules
+
+# Builds previos y datos locales
+frontend/dist
+backend/data
+
+# Control de versiones
+.git
+.gitignore
+
+# Tests y reportes de Playwright
+tests
+playwright-report
+test-results
+
+# Variables de entorno locales (mantener plantilla .env.example)
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
